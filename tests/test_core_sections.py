@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import pytest
+
+from swift_recover.core.sections import ELF_NAMES, KEYS, MACHO_NAMES, canonical, locate
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("__swift5_types", "__swift5_types"),
+    ("__TEXT.__swift5_types", "__swift5_types"),
+    ("__TEXT,__swift5_fieldmd", "__swift5_fieldmd"),
+    ("__DATA_CONST.__swift5_proto", "__swift5_proto"),
+    (".swift5_fieldmd", "swift5_fieldmd"),
+    ("swift5_fieldmd", "swift5_fieldmd"),
+    (".rela.swift5_fieldmd", "rela.swift5_fieldmd"),
+    ("text.__swift5_types", "text.__swift5_types"),
+    ("__TEXT.", "__TEXT."),
+    ("  __swift5_types ", "__swift5_types"),
+])
+def test_canonical(name, expected):
+    assert canonical(name) == expected
+
+
+def test_tables_cover_every_key():
+    assert set(MACHO_NAMES.values()) == set(KEYS)
+    assert set(ELF_NAMES.values()) == set(KEYS) - {"types2"}
+
+
+def test_locate_macho_variants_and_duplicates():
+    found = locate([("__swift5_types", 0x100, 0x108), ("__TEXT.__swift5_types", 0x200, 0x204),
+                    ("__TEXT,__swift5_types2", 0x300, 0x304), ("__TEXT,__swift5_fieldmd", 0x400, 0x410),
+                    ("__swift5_reflstr", 0x500, 0x503), ("__text", 0, 0x100), ("__swift5_types", 0x100, 0x108)])
+    assert found.fmt == "mach-o" and found.get("types") == ((0x100, 0x108), (0x200, 0x204))
+    assert found.get("types2") == ((0x300, 0x304),) and found.get("fieldmd") == ((0x400, 0x410),)
+    assert found.get("reflstr") == ((0x500, 0x503),)  # a string section keeps its odd size
+    assert found.get("assocty") == () and not found.empty and found.legacy == () and found.warnings == ()
+
+
+def test_locate_elf_and_odd_sizes():
+    found = locate([("swift5_type_metadata", 0x10, 0x1B), ("swift5_protocols", 0x20, 0x22),
+                    (".swift5_protocol_conformances", 0x30, 0x34), ("swift5_assocty", 0x40, 0x40)])
+    assert found.fmt == "elf"
+    assert found.get("types") == ((0x10, 0x18),) and found.get("protos") == ()
+    assert found.get("proto") == ((0x30, 0x34),) and found.get("assocty") == ()
+    assert len(found.warnings) == 2 and "not a multiple of 4" in found.warnings[0]
+
+
+def test_locate_symbol_fallback():
+    symbols = [("__start_swift5_type_metadata", 0x1000), ("__stop_swift5_type_metadata", 0x1010),
+               ("__start_swift5_fieldmd", 0x2000), ("__stop_swift5_fieldmd", 0x1FF0),
+               ("__start_swift5_assocty", 0x3000), ("main", 0x10), ("__start_swift5_proto", "bad"), "junk",
+               (None, 5), ("__start_swift5_type_metadata", 0x9999)]
+    found = locate([], symbols)
+    assert found.fmt == "elf" and found.get("types") == ((0x1000, 0x1010),)
+    assert found.get("fieldmd") == () and any("__stop_swift5_fieldmd" in w for w in found.warnings)
+    assert found.get("assocty") == ()
+    # sections win over the symbols
+    assert locate([("swift5_type_metadata", 0x50, 0x54)], symbols).get("types") == ((0x50, 0x54),)
+
+
+def test_locate_legacy_bad_entries_and_nothing():
+    found = locate([("__swift3_typeref", 0, 4), ("__TEXT.__swift4_fieldmd", 4, 8), ("swift3_fieldmd", 8, 12),
+                    ("__swift5_types", 0x10, 0x8), ("__swift5_proto", -4, 4), ("bad",), None,
+                    ("__swift5_protos", "x", 5)])
+    assert found.fmt == "mach-o" and found.empty
+    assert found.legacy == ("__swift3_typeref", "__TEXT.__swift4_fieldmd", "swift3_fieldmd")
+    assert sum("invalid range" in w for w in found.warnings) == 2
+    assert sum("could not be read" in w for w in found.warnings) == 3
+    nothing = locate([(".text", 0, 10)])
+    assert nothing.fmt is None and nothing.empty and nothing.legacy == ()
+
+
+def test_locate_caps_the_number_of_sections():
+    found = locate((("x", i, i + 1) for i in range(5000)))
+    assert any("more than 4096 sections" in w for w in found.warnings)
