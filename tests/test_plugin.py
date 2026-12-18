@@ -336,3 +336,56 @@ def test_elf_without_sections_uses_the_start_stop_symbols():
     task = plugin.recover_types(view)
     assert task.completed and [t.full_name for t in task.analysis.types] == ["m.T"]
     assert view.get_type_by_name("m.T").width == 8
+
+
+def test_an_analysis_of_a_layout_that_changed_while_it_ran_is_not_kept(monkeypatch):
+    """The cache key is the layout the analysis read: a section added while it runs leaves nothing cached (the
+    stale analysis was kept under the new layout before)."""
+    fx = zoo()
+    view = view_from_fixture(fx)
+    real = plugin.analyze
+
+    def analyze(*args, **kwargs):
+        progress = kwargs["progress"]
+
+        def changing(text):
+            view._sections["__extra"] = bn.Section("__extra", view.end, 0x10)
+            progress(text)
+
+        kwargs["progress"] = changing
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(plugin, "analyze", analyze)
+    task = plugin.show_report_command(view)
+    assert task.completed and task.analysis is not None and plugin.cached_analysis(view) is None
+    assert "main.Point" in bn.REPORTS[-1][2]  # the command itself still used its analysis
+    monkeypatch.setattr(plugin, "analyze", real)
+    again = plugin.show_report_command(view)
+    assert again.analysis is not task.analysis and plugin.cached_analysis(view) is again.analysis
+
+
+def test_names_for_the_demangler_poll_for_cancellation(monkeypatch):
+    """The step between the analysis and the demangler polls Cancel (it could run for minutes before)."""
+    view = view_from_fixture(zoo())
+    state = {"collecting": False}
+
+    def tick_factory(should_cancel, message="analysis cancelled", interval=0.0):
+        def tick():
+            if state["collecting"]:
+                raise AnalysisCancelled(message)
+        return tick
+
+    real = plugin.pure_names
+
+    def collecting(analysis, *args, **kwargs):
+        state["collecting"] = True
+        try:
+            return real(analysis, *args, **kwargs)
+        finally:
+            state["collecting"] = False
+
+    monkeypatch.setattr(plugin, "cancel_poll", tick_factory)
+    monkeypatch.setattr(plugin, "pure_names", collecting)
+    task = plugin.show_report_command(view)
+    assert not task.completed and ("warn", "cancelled", "Swift Metadata Recover") in bn.LOG
+    assert bn.DEMANGLE_CALLS == [] and bn.REPORTS == []

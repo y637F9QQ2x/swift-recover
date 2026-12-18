@@ -546,7 +546,7 @@ def zoo(ptrsize: int = 8, big_endian: bool = False, fmt: str = "mach-o", objc: O
     b.struct("main.Box", main, [("value", [b"x"], var)], generic=True)
     # protocol Container { associatedtype Item }
     container = b.protocol("main.Container", main, ["Item"], requirements=2)
-    b.list_entry("protos", b.got(b.extern("$s3Lib7HelpersPMp")), 1)
+    b.list_entry("protos", b.got(b.extern("$s3Lib7HelpersMp")), 1)  # protocol Mp: no P after the name
     # struct Resilient { var data: Foundation.Data } needs singleton metadata initialization
     b.struct("main.Resilient", main, [("data", [b"10Foundation4DataV"], var)], init=1)
     # conformances

@@ -21,7 +21,10 @@ chained fixups, so static metadata (sizes and offsets) of Mach-O samples is
 not found and only their records are checked; ELF samples check both.
 
 ``SWIFT_RECOVER_PERF=1`` analyzes a synthetic image of 50,000 types under a
-CPU-time limit.
+CPU-time limit here, and it also turns on every CPU-time bound in
+``tests/test_core_fuzz.py``, ``tests/test_core_hostile.py`` and
+``tests/test_core_structs.py``; all of them are off by default because they
+depend on the machine (the functional checks of those tests always run).
 """
 
 from __future__ import annotations

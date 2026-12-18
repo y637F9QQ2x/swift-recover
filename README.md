@@ -95,21 +95,32 @@ messages come from the `Swift Metadata Recover` logger.
   (struct, class, enum and protocol, with parent, superclass, fields with
   types and offsets, cases, conformances and associated types) and, for each
   type without a Binary Ninja type, the reason. The report shows up to 2000
-  types; Save Type Dump... writes all of them as plain text.
+  types with up to 256 fields, cases and typealiases each, up to 2000
+  entries of each other section (protocols, conformances and associated
+  types of other types, other field descriptors with up to 256 records),
+  and at most 200,000 lines and 32 MiB of declarations in all; a line says
+  how many more there are. Save Type Dump... writes all of them as plain
+  text. Both list up to 64 associated types of a protocol.
 - **Crafted input cannot crash or stall the analysis.** Every read is bounds
   checked; counts, record sizes, name lengths (padding included), parent
   chains (64 levels, with cycle detection) and the mangled-name renderer
   (256 stack entries, 64 levels, 4096 characters) are capped; a bad record
   becomes a warning and the rest is still read. The total work is bounded
-  too: each mangled name is read once, each context is named once per
-  request (with a cap on naming it again), full names and imported symbol
-  names are cut to a fixed length, field descriptors come from one walk of
-  the `fieldmd` sections (a pointer into the middle of one is refused, and
-  others are read within a record budget), a field descriptor that several
-  types point at is read, planned and listed once, and the static metadata
-  search reads each field offset vector once within an offset budget. Every
-  step polls Cancel by time. No data is decompressed, so no decompression
-  limit is involved.
+  too: each mangled name and each plain name is read once (records that
+  share a name share one copy, and the plain names kept are capped at 64
+  Mi characters in all), a protocol keeps at most as many associated type
+  names as it has requirements (and at most 256), each context is named once
+  per request (with a cap on naming it again), the type an extension
+  extends is rendered once (once per request when its name depends on
+  where it is asked from) within 64 MiB of rendered names in all, full
+  names and imported symbol names are cut to a fixed length, a shared
+  mangled name's references are collected once, field descriptors come
+  from one walk of the `fieldmd` sections (a pointer into the middle of one
+  is refused, and others are read within a record budget), a field
+  descriptor that several types point at is read, planned and listed once,
+  and the static metadata search reads each field offset vector once within
+  an offset budget. Every step polls Cancel by time. No data is
+  decompressed, so no decompression limit is involved.
 
 ## Installation
 
@@ -264,7 +275,7 @@ unless an environment variable turns them on:
 | Variable | Effect |
 |---|---|
 | `SWIFT_RECOVER_SAMPLES` | A directory: analyzes every ELF and Mach-O file below it (with `tests/realbin.py`) and compares it with a `<file>.expected.json` next to it when there is one. |
-| `SWIFT_RECOVER_PERF` | `1`: analyzes a synthetic image of 50,000 types under a time limit. |
+| `SWIFT_RECOVER_PERF` | `1`: turns on every CPU-time bound in `tests/test_core_fuzz.py`, `tests/test_core_hostile.py` and `tests/test_core_structs.py`, and the analysis of a synthetic image of 50,000 types under a time limit in `tests/test_real_binaries.py`; all of them are off by default because they depend on the machine (the functional checks of those tests always run). |
 | `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stand-in with its sources (the usual install locations are tried without it). |
 
 ## License

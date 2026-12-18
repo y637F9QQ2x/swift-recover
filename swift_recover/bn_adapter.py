@@ -38,8 +38,8 @@ SYMBOL_WINDOW = 64 << 20
 #: Longest symbol name passed to the core (longer names are not Swift names this plugin can use).
 MAX_SYMBOL_NAME = 4096
 MAX_LOGGED_ERRORS = 20
-#: Edits between two cancellation polls.
-_POLL = 1024
+#: Members of a built type between two cancellation polls.
+_MEMBER_POLL = 256
 #: Consecutive demangler failures after which it is no longer asked.
 _DEMANGLER_FAILURES = 100
 _AUTO_NAME = re.compile(r"^(?:sub|data|j_sub|byte|word|dword|qword|unk|off|str|jump)_[0-9a-fA-F]+$")
@@ -47,6 +47,7 @@ _SWIFT_PREFIXES = ("$s", "_$s", "$S", "_$S", "OBJC_CLASS_$_", "_OBJC_CLASS_$_", 
 
 Progress = Optional[Callable[[str], None]]
 Cancelled = Optional[Callable[[], bool]]
+Tick = Optional[Callable[[], None]]
 
 
 # --------------------------------------------------------------------------- logging / UI
@@ -555,7 +556,11 @@ _DESCRIPTOR_RECORDS = MappingProxyType({
 
 
 class _Writer:
-    """Applies edits and counts what happened; one failing edit never stops the others."""
+    """Applies edits and counts what happened; one failing edit never stops the others.
+
+    Cancellation is polled by time (:func:`~.core.errors.cancel_poll`), so a
+    few edits that each take long (a type of many members) still poll it.
+    """
 
     def __init__(self, bv, summary: ApplySummary, cancelled: Cancelled, ptrsize: int) -> None:
         self.bv = bv
@@ -563,13 +568,19 @@ class _Writer:
         self.cancelled = cancelled
         self.ptrsize = ptrsize
         self.edits = 0
+        self.tick = cancel_poll(cancelled, "cancelled while applying")
         self.records: Dict[str, Any] = {}
         self.symbols: Dict[int, Tuple[Any, str]] = {}
 
+    def poll(self) -> None:
+        """Poll for cancellation (by time); raises :class:`AnalysisCancelled`."""
+        if self.tick is not None:
+            self.tick()
+
     def check(self) -> None:
+        """Count an edit (statistics only) and poll for cancellation."""
         self.edits += 1
-        if self.edits % _POLL == 0 and self.cancelled is not None and self.cancelled():
-            raise AnalysisCancelled("cancelled while applying")
+        self.poll()
 
     def error(self, text: str) -> None:
         self.summary.errors += 1
@@ -665,11 +676,16 @@ class _Writer:
 
     # -- references and comments
     def reference(self, source: int, target: int) -> None:
+        """Add a data reference to an address the view has (a reference into code is kept by the analysis without
+        a check, since its image leaves the code sections out)."""
         self.check()
         adder = getattr(self.bv, "add_user_data_ref", None)
         if not callable(adder):
             return
+        valid = getattr(self.bv, "is_valid_offset", None)
         try:
+            if callable(valid) and not valid(target):
+                return
             adder(source, target)
             self.summary.references += 1
         except Exception as exc:
@@ -801,36 +817,46 @@ def _reference_class(cls: Optional[str]):
     return bn.NamedTypeReferenceClass.StructNamedTypeClass
 
 
-def _check_built(built, width: int, members: int, what: str) -> None:
+def _polled(items, tick: Tick) -> Iterator[Any]:
+    """``items``, calling ``tick`` (a cancellation poll) every :data:`_MEMBER_POLL` items."""
+    for index, item in enumerate(items):
+        if tick is not None and not index % _MEMBER_POLL:
+            tick()
+        yield item
+
+
+def _check_built(built, width: int, members: int, what: str, tick: Tick = None) -> None:
     """Refuse a built type whose width or member count is not what was planned.
 
     Binary Ninja's builders do not refuse a bad plan: an overlapping member
     replaces the one it overlaps and a member past the end grows the width.
     """
     found_width = int(getattr(built, "width", width))
-    found_members = len(list(getattr(built, "members", None) or []))
+    found_members = sum(1 for _member in _polled(getattr(built, "members", None) or [], tick))
     if found_width != width or found_members != members:
         raise ValueError(f"the {what} would be {found_width} bytes with {found_members} members, not {width} bytes "
                          f"with {members}")
 
 
-def _structure(plan: StructPlan, ptrsize: int):
+def _structure(plan: StructPlan, ptrsize: int, tick: Tick = None):
+    """The structure of ``plan``; ``tick`` (a cancellation poll) is called every 256 members."""
     variant = bn.StructureVariant.ClassStructureType if plan.kind == "class" else \
         bn.StructureVariant.StructStructureType
     builder = bn.StructureBuilder.create(type=variant, width=plan.width)
-    for member in plan.members:
+    for member in _polled(plan.members, tick):
         builder.add_member_at_offset(member.name, _member_type(member.bn, ptrsize), member.offset)
     built = builder.immutable_copy()
-    _check_built(built, plan.width, len(plan.members), "structure")
+    _check_built(built, plan.width, len(plan.members), "structure", tick)
     return built
 
 
-def _enumeration(plan: EnumPlan):
+def _enumeration(plan: EnumPlan, tick: Tick = None):
+    """The enumeration of ``plan``; ``tick`` (a cancellation poll) is called every 256 cases."""
     builder = bn.EnumerationBuilder.create(width=plan.width, sign=False)
-    for name, value in plan.cases:
+    for name, value in _polled(plan.cases, tick):
         builder.append(name, value)
     built = builder.immutable_copy()
-    _check_built(built, plan.width, len(plan.cases), "enumeration")
+    _check_built(built, plan.width, len(plan.cases), "enumeration", tick)
     return built
 
 
@@ -842,28 +868,62 @@ def _member_key(member) -> str:
     return f"{name}|{position}|{getattr(member, 'type', '')}"
 
 
-def fingerprint(type_obj) -> Optional[str]:
+def _class_spellings(type_class) -> Tuple[str, ...]:
+    """How a type class is written into a fingerprint: the stable spelling first, then the ones earlier versions
+    stored.
+
+    The stable spelling is the enumeration member's name
+    (``StructureTypeClass``).  Version 1.0.0 stored ``str()`` of the member,
+    which is ``TypeClass.StructureTypeClass`` on Python 3.10 and ``4`` from
+    Python 3.11 on (``IntEnum.__str__`` became ``int.__str__``).
+    """
+    name = getattr(type_class, "name", None)
+    if isinstance(name, str) and isinstance(type_class, int):
+        return (name, f"{type(type_class).__name__}.{name}", str(int(type_class)))
+    if isinstance(type_class, int):
+        return (str(int(type_class)),)
+    if isinstance(name, str):
+        return (name, str(type_class))
+    return (str(type_class),)
+
+
+def _fingerprints(type_obj, tick: Tick = None) -> Tuple[str, ...]:
+    """The fingerprint of ``type_obj`` in every spelling of its type class (the stable one first; ``()`` when the
+    type cannot be read).  ``tick`` (a cancellation poll) is called every 256 members."""
+    if type_obj is None:
+        return ()
+    try:
+        spellings = _class_spellings(getattr(type_obj, "type_class", ""))
+        rest = [str(int(getattr(type_obj, "width", 0) or 0))]
+        rest += [_member_key(member) for member in _polled(getattr(type_obj, "members", None) or [], tick)]
+    except AnalysisCancelled:
+        raise
+    except Exception:  # an API difference: no fingerprint
+        return ()
+    tail = "\x1f".join(rest)
+    return tuple(hashlib.sha256(f"{spelling}\x1f{tail}".encode("utf-8", "replace")).hexdigest()[:32]
+                 for spelling in spellings)
+
+
+def fingerprint(type_obj, tick: Tick = None) -> Optional[str]:
     """A short hash of a type's class, width and members (``None`` when it cannot be read).
 
     It tells whether a type is still as this plugin defined it, so a type
-    the user changed is never replaced.
+    the user changed is never replaced.  It is the same on every Python
+    version (the type class is spelled by its name); ``tick`` (a
+    cancellation poll) is called every 256 members.
     """
-    if type_obj is None:
-        return None
-    try:
-        parts = [str(getattr(type_obj, "type_class", "")), str(int(getattr(type_obj, "width", 0) or 0))]
-        parts += [_member_key(member) for member in list(getattr(type_obj, "members", None) or [])]
-    except Exception:  # an API difference: no fingerprint
-        return None
-    return hashlib.sha256("\x1f".join(parts).encode("utf-8", "replace")).hexdigest()[:32]
+    found = _fingerprints(type_obj, tick)
+    return found[0] if found else None
 
 
-def _replaceable(existing, previous: Dict[str, Optional[str]], name: str) -> bool:
+def _replaceable(existing, previous: Dict[str, Optional[str]], name: str, tick: Tick = None) -> bool:
     """Whether a type of this name may be replaced: absent, an empty placeholder, a void typedef, or a type this
-    plugin created that still has the fingerprint it was created with."""
+    plugin created that still has the fingerprint it was created with (stored by this version, or by 1.0.0 under
+    either Python spelling of the type class)."""
     if existing is None:
         return True
-    if name in previous and previous[name] is not None and fingerprint(existing) == previous[name]:
+    if name in previous and previous[name] is not None and previous[name] in _fingerprints(existing, tick):
         return True
     type_class = getattr(existing, "type_class", None)
     if type_class == bn.TypeClass.VoidTypeClass:
@@ -891,11 +951,14 @@ def prepare_types(writer: _Writer, plan: TypePlan,
                 existing = writer.bv.get_type_by_name(bn.QualifiedName([item.name]))
             except Exception:
                 existing = None
-            if not _replaceable(existing, previous, item.name):
+            if not _replaceable(existing, previous, item.name, writer.poll):
                 writer.summary.types_kept += 1
                 continue
             try:
-                built = _structure(item, writer.ptrsize) if kind == "struct" else _enumeration(item)
+                built = _structure(item, writer.ptrsize, writer.poll) if kind == "struct" else \
+                    _enumeration(item, writer.poll)
+            except AnalysisCancelled:
+                raise
             except Exception as exc:
                 writer.error(f"could not build the type {item.name}: {exc}")
                 continue
@@ -909,7 +972,7 @@ def _created(writer: _Writer, name: str, built) -> Optional[str]:
         stored = writer.bv.get_type_by_name(bn.QualifiedName([name]))
     except Exception:  # an API difference: fingerprint what was built
         stored = None
-    return fingerprint(stored if stored is not None else built)
+    return fingerprint(stored if stored is not None else built, writer.poll)
 
 
 def define_types(writer: _Writer, pending: Sequence[Tuple[str, Any, str]],
@@ -942,6 +1005,8 @@ def define_types(writer: _Writer, pending: Sequence[Tuple[str, Any, str]],
             writer.bv.define_user_type(bn.QualifiedName([name]), built)
             _count(writer.summary, kind)
             created[name] = _created(writer, name, built)
+        except AnalysisCancelled:
+            raise
         except Exception as exc:
             writer.error(f"could not define the type {name}: {exc}")
     return created

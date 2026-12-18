@@ -19,11 +19,11 @@ import pytest
 
 from swift_recover.core.conformances import (decode_conformance_record, decode_protocol_record, decode_type_record,
                                              parse_assoc, parse_conformance, walk_assocty, walk_records)
-from swift_recover.core.context import ContextTable
+from swift_recover.core.context import ContextTable, CStringCache, parse_context
 from swift_recover.core.errors import ParseError
 from swift_recover.core.fields import parse_field_descriptor, walk_fieldmd
 from swift_recover.core.image import MemoryImage, Region
-from swift_recover.core.mangled import MangledName, SymRef, raw_text, read_mangled, render, symbol_type
+from swift_recover.core.mangled import MangledName, NameCache, SymRef, raw_text, read_mangled, render, symbol_type
 from swift_recover.core.metadata import find_layouts
 from swift_recover.core.recover import analyze
 from swift_recover.core.report import (descriptor_comment, markdown_report, metadata_summary, plaintext_report,
@@ -499,3 +499,70 @@ def test_fuzz_read_state():
             assert all(isinstance(v, str) and k in state["types_created"] for k, v in prints.items())
         fuzz.run(lambda: read_state(value))
     assert accepted > 800
+
+
+PROTOCOL_SEEDS = (b"s5Error_pSg", b"So8NSCoding_p", b"s5Error_So8NSCodingp", b"SaySo8NSCoding_pG", b"s5Error_Xl",
+                  b"4main5OuterV5Inner_p", b"s6ResultOySis5Error_pG")
+PROTOCOL_ALPHABET = b"sSo_pXlyGg0123456789aEVCOPrRiq"
+
+
+def test_fuzz_protocol_lists_and_protocol_descriptor_symbols():
+    """Protocol lists in the ``context decl-name`` form and ``Mp`` symbols, mutated: text or ``None``, never an
+    exception."""
+    rng = random.Random(SEED + 12)
+    fuzz = Fuzz(SEED + 12)
+    for _ in range(ITERATIONS):
+        raw = bytearray(rng.choice(PROTOCOL_SEEDS))
+        for _step in range(rng.randint(1, 4)):
+            position = rng.randrange(len(raw) + 1)
+            choice = rng.random()
+            if choice < 0.4 and raw:
+                raw[min(position, len(raw) - 1)] = rng.choice(PROTOCOL_ALPHABET)
+            elif choice < 0.7:
+                raw.insert(position, rng.choice(PROTOCOL_ALPHABET))
+            elif raw:
+                del raw[min(position, len(raw) - 1)]
+        data = bytes(raw)
+
+        def case():
+            text = render(MangledName(0, data))
+            assert text is None or (isinstance(text, str) and len(text) <= 4096)
+            info = symbol_type("$s" + data.decode("latin-1") + "Mp")
+            assert info is None or (info.suffix == "Mp" and (info.text is None or len(info.text) <= 4096))
+        fuzz.run(case)
+
+
+def _outcome(parse):
+    try:
+        return parse()
+    except ParseError:
+        return "error"
+
+
+def test_fuzz_parsers_give_the_same_records_through_the_name_caches():
+    """On mutated images, every parser gives the same result (or an error) through the shared name
+    caches, asked twice, as without them."""
+    fuzz = Fuzz(SEED + 13)
+    for index in range(ITERATIONS):
+        fx, image = fuzz.image(index, ("text",))
+
+        def case():
+            names, strings = NameCache(image), CStringCache(image)
+            table = ContextTable(image, names, strings=strings)
+            for address in labels(fx, "desc:") + labels(fx, "ext:") + labels(fx, "anon:"):
+                expected = _outcome(lambda: parse_context(image, address))
+                for _ in range(2):
+                    assert _outcome(lambda: table.get(address)) == expected
+            for address in labels(fx, "fields:"):
+                expected = _outcome(lambda: parse_field_descriptor(image, address))
+                for _ in range(2):
+                    assert _outcome(lambda: parse_field_descriptor(image, address, names, strings=strings)) == expected
+            for address in labels(fx, "conformance#"):
+                expected = _outcome(lambda: parse_conformance(image, address))
+                for _ in range(2):
+                    assert _outcome(lambda: parse_conformance(image, address, strings)) == expected
+            for address in labels(fx, "assoc#"):
+                expected = _outcome(lambda: parse_assoc(image, address))
+                for _ in range(2):
+                    assert _outcome(lambda: parse_assoc(image, address, names, None, strings)) == expected
+        fuzz.run(case)

@@ -8,11 +8,14 @@ import tracemalloc
 
 import pytest
 
+from swift_recover.core import context as ctx
 from swift_recover.core.context import ContextTable
+from swift_recover.core.errors import AnalysisCancelled
 from swift_recover.core.image import MemoryImage, Region
 from swift_recover.core.metadata import Layout
 from swift_recover.core import recover
-from swift_recover.core.recover import analyze
+from swift_recover.core import report
+from swift_recover.core.recover import FieldInfo, analyze, pure_names
 from swift_recover.core.report import descriptor_comment, markdown_report, plaintext_report, type_dump
 from swift_recover.core.sections import locate
 from swift_recover.core.structs import plan_types
@@ -204,8 +207,9 @@ def bounded(case, seconds: float, megabytes: float):
 
 
 def full_run(fx):
-    """The analysis, the plan and every report, as the plugin runs them."""
+    """The analysis, the names for the demangler, the plan and every report, as the plugin runs them."""
     analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    pure_names(analysis, tick=lambda: None)
     plan = plan_types(analysis)
     markdown_report(analysis, "T", "x", plan=plan)
     plaintext_report(analysis, "T", "x", plan=plan)
@@ -274,6 +278,23 @@ def test_many_types_sharing_one_huge_field_descriptor():
     assert plan.reason(analysis.types[5].address) == "its field descriptor is the one of m.T0"
     dump = type_dump(analysis, plan=plan)
     assert dump.count("fields or cases: the field descriptor of m.T0") == 999
+    # The names for the demangler look at the shared records once, not once per type (16 million times before).
+    visits = []
+
+    class Probe:
+        pure = None
+
+        @property
+        def text(self):
+            visits.append(1)
+            return None
+
+    shared = tuple(FieldInfo(info.record, Probe()) for info in first.fields)
+    for item in analysis.types:
+        item.fields = shared
+    ticks = []
+    assert pure_names(analysis, tick=lambda: ticks.append(1)) == []
+    assert len(visits) == count and len(ticks) <= len(analysis.types) + count // 256 + 1
 
 
 def test_overlapping_field_descriptors_in_a_repeated_block(monkeypatch):
@@ -378,3 +399,340 @@ def test_context_table_survives_a_deep_mutual_extension_chain():
     table = ContextTable(fx.image)
     name = table.full_name(fx.addr("desc:m.N99"))
     assert isinstance(name, str) and name.endswith(".N99")
+
+
+# --------------------------------------------------------------------------- shared names, extensions and reports
+
+#: A 3.9 KB mangled name that renders (``Swift.a.a...a``, 1301 levels of one-letter structs in one stack entry).
+LONG = b"s1aV" + b"1aV" * 1300
+LONG_TEXT = "Swift" + ".a" * 1301
+
+
+def counting_render(monkeypatch):
+    """Count the renderings of extension names (the byte length of each name rendered)."""
+    calls = []
+    real = ctx.render
+
+    def counting(name, resolve=None):
+        calls.append(len(name.raw))
+        return real(name, resolve)
+
+    monkeypatch.setattr(ctx, "render", counting)
+    return calls
+
+
+def test_a_shared_long_extension_parent_is_rendered_once(monkeypatch):
+    """2000 types live in one extension of a 3.9 KB type name (rendered again for each type before: 4.7 s)."""
+    calls = counting_render(monkeypatch)
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    extension = b.extension(main, [LONG], "ext:E")
+    for index in range(2000):
+        label = f"desc:C{index}"
+        item = b._context(label, STRUCT | 0x40, extension, 28)
+        b.rel(item, 8, b.cstring(f"C{index}"))
+        b.list_entry("types", label)
+    fx = b.build()
+    analysis, _plan = bounded(lambda: full_run(fx), CASE_SECONDS, 96)
+    assert [t.full_name for t in analysis.types] == [f"{LONG_TEXT}.C{index}" for index in range(2000)]
+    assert calls == [len(LONG)]
+
+
+def test_an_unrenderable_extension_under_a_fan_out_is_rendered_once(monkeypatch):
+    """64 types live in extension F (3.9 KB, cannot be rendered); extension E names all of them and 100 listed types
+    live in E.  Every request named the 64 types again and rendered F for each of them (6,500 renderings and 15 s
+    before; 66,000 and 183 s with 256 and 300)."""
+    calls = counting_render(monkeypatch)
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    unrenderable = b.extension(main, [LONG + b"Z"], "ext:F")
+    for index in range(64):
+        item = b._context(f"desc:U{index}", STRUCT | 0x40, unrenderable, 28)
+        b.rel(item, 8, b.cstring(f"U{index}"))
+    fan = b.extension(main, [ref(f"desc:U{index}") for index in range(64)], "ext:E")
+    for index in range(100):
+        label = f"desc:T{index}"
+        item = b._context(label, STRUCT | 0x40, fan, 28)
+        b.rel(item, 8, b.cstring(f"T{index}"))
+        b.list_entry("types", label)
+    fx = b.build()
+    analysis, _plan = bounded(lambda: full_run(fx), CASE_SECONDS, 32)
+    assert [t.full_name for t in analysis.types] == [f"(extension).T{index}" for index in range(100)]
+    # F (no references, so it renders the same everywhere) once for good; E (its references are names that are not
+    # complete) once per request, and one request per listed type.
+    assert calls.count(len(LONG) + 1) == 1 and len(calls) <= 2 + len(analysis.types)
+    assert sum(calls) <= len(LONG) + 1 + 5 * 64 * len(analysis.types) <= ctx.MAX_RENDER_BYTES
+
+
+def test_extension_names_past_the_render_budget(monkeypatch):
+    """Rendering stops at the budget: the extensions past it are named (extension), with one warning."""
+    monkeypatch.setattr(ctx, "MAX_RENDER_BYTES", 2 * len(LONG))
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    for index in range(5):
+        extension = b.extension(main, [LONG], f"ext:{index}")
+        b.struct(f"m.C{index}", extension, [])
+    fx = b.build()
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    names = [t.full_name for t in analysis.types]
+    assert names == [f"{LONG_TEXT}.C0", f"{LONG_TEXT}.C1"] + [f"(extension).C{index}" for index in range(2, 5)]
+    assert sum("mangled names of extensions are longer than" in w for w in analysis.warnings) == 1
+
+
+def test_protocols_sharing_one_associated_type_list():
+    """2000 protocols point at one list of 1365 associated type names (135 MiB kept, 57 MiB reports before)."""
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    shared = b.cstring(" ".join(["ab"] * 1365))
+    for index in range(2000):
+        label = b.protocol(f"m.P{index}", main, requirements=4096)
+        b.rel(b.items[label], 20, shared)
+    fx = b.build()
+    analysis, _plan = bounded(lambda: full_run(fx), CASE_SECONDS, 64)
+    kept = [p.descriptor.associated_type_names for p in analysis.protocols]
+    assert len(kept) == 2000 and all(names is kept[0] for names in kept)
+    assert len(kept[0]) == ctx.MAX_ASSOCIATED_TYPE_NAMES
+    assert all(p.descriptor.more_associated_types == 1365 - 256 for p in analysis.protocols)
+    assert any("associated types more than the 256 kept" in w for w in analysis.warnings)
+    for text in (markdown_report(analysis, "T", "x"), plaintext_report(analysis, "T", "x"), type_dump(analysis)):
+        assert text.count("    associatedtype ab") == 2000 * report.MAX_ASSOCIATED_LINES
+        assert text.count("    // ... 1301 more associated types") == 2000
+
+
+def test_requirements_cap_the_associated_type_names():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    b.protocol("m.P", main, ["A", "B", "C"], requirements=2)
+    b.protocol("m.Q", main, ["A"], requirements=0)
+    fx = b.build()
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    p, q = (proto.descriptor for proto in analysis.protocols)
+    assert (p.associated_type_names, p.more_associated_types) == (("A", "B"), 1)
+    assert (q.associated_type_names, q.more_associated_types) == ((), 1)
+
+
+def orphan_records_naming_one_string(records: int, length: int = 4095):
+    """One field descriptor that no type points at, whose ``records`` records all name one ``length``-byte string."""
+    b = SwiftImageBuilder()
+    shared = b.cstring("N" * length, "reflstr")
+    item = b.add("fieldmd", "fields:big", bytes(16 + 12 * records), 4)
+    item.data[10:12] = (12).to_bytes(2, "little")
+    item.data[12:16] = records.to_bytes(4, "little")
+    for index in range(records):
+        b.rel(item, 16 + 12 * index + 8, shared)
+    return b.build()
+
+
+def test_records_sharing_one_plain_name_share_one_string():
+    """16,384 field records name one 4095-byte string (70.8 MiB kept before, 378 times the section)."""
+    fx = orphan_records_naming_one_string(1 << 14)
+    analysis = bounded(lambda: analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc),
+                       CASE_SECONDS, 24)
+    (orphan,) = analysis.orphan_field_descriptors
+    assert len(orphan.descriptor.records) == 1 << 14
+    assert len({id(record.name) for record in orphan.descriptor.records}) == 1
+
+
+def test_type_descriptors_sharing_one_name_share_one_string():
+    """2000 struct descriptors name one 4000-byte string (each kept its own copy before)."""
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    shared = b.cstring("L" * 4000)
+    for index in range(2000):
+        label = f"desc:T{index}"
+        item = b._context(label, STRUCT | 0x40, main, 28)
+        b.rel(item, 8, shared)
+        b.list_entry("types", label)
+    fx = b.build()
+    analysis = bounded(lambda: analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc),
+                       CASE_SECONDS, 24)
+    assert len(analysis.types) == 2000 and len({id(t.descriptor.name) for t in analysis.types}) == 1
+
+
+def test_overlapping_names_are_kept_within_a_character_budget(monkeypatch):
+    """Records that point one byte apart into one long string name distinct strings: the characters kept in all
+    are capped, and the records past the cap carry the error."""
+    monkeypatch.setattr(ctx, "MAX_STRING_CHARS", 64 * 1000)
+    records = 1000
+    b = SwiftImageBuilder()
+    shared = b.cstring("N" * 2000, "reflstr")
+    item = b.add("fieldmd", "fields:big", bytes(16 + 12 * records), 4)
+    item.data[10:12] = (12).to_bytes(2, "little")
+    item.data[12:16] = records.to_bytes(4, "little")
+    for index in range(records):
+        b.rel(item, 16 + 12 * index + 8, shared, index)
+    fx = b.build()
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    (orphan,) = analysis.orphan_field_descriptors
+    named = [record for record in orphan.descriptor.records if record.name]
+    assert sum(len(record.name) for record in named) <= 64 * 1000 and 0 < len(named) < records
+    assert "characters in all" in orphan.descriptor.records[-1].error
+
+
+def test_reports_of_one_huge_orphan_descriptor_are_capped():
+    """4096 records that name one 4095-byte string: the report lists 256 of them (8.4 MB reports before)."""
+    records = 1 << 12
+    fx = orphan_records_naming_one_string(records)
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    line = "//     " + "N" * 2041 + "..."
+    for text in (markdown_report(analysis, "T", "x"), plaintext_report(analysis, "T", "x")):
+        assert text.count(line) == report.MAX_REPORT_FIELDS and len(text) < (report.MAX_REPORT_FIELDS + 64) * 2100
+        assert f"//     ... {records - 256} more records (Save Type Dump... writes all of them)" in text
+    assert type_dump(analysis).count(line) == records
+
+
+def many_conformances(b: SwiftImageBuilder, count: int, protocol: str, kind: int, target: str) -> None:
+    """``count`` conformance descriptors of ``target`` (a type descriptor for kind 0, a string for kind 2) to
+    ``protocol``, laid out back to back, and their list entries."""
+    confs = b.label("confs")
+    item = b.add("conf", confs, bytes(16 * count), 4)
+    entries = b.add("proto", b.label("entries"), bytes(4 * count), 4)
+    flags = (kind << 3).to_bytes(4, "little")
+    for index in range(count):
+        at = 16 * index
+        b.rel(item, at, protocol)
+        b.rel(item, at + 4, target)
+        item.data[at + 12:at + 16] = flags
+        b.rel(entries, 4 * index, confs, at)
+
+
+def test_reports_list_at_most_2000_conformances_of_other_types():
+    """50,000 conformances of an Objective-C class: the reports list 2000 and count the rest."""
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    protocol = b.protocol("m.P", main)
+    many_conformances(b, 50_000, protocol, 2, b.cstring("NSThing"))
+    fx = b.build()
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    assert len(analysis.conformances) == 50_000
+    assert len({id(info.type_name) for info in analysis.conformances}) == 1  # one shared class name
+    for text in (markdown_report(analysis, "T", "x"), plaintext_report(analysis, "T", "x")):
+        assert text.count("extension NSThing : m.P {}") == report.MAX_REPORT_ENTRIES
+        assert "// ... 48000 more conformances (Save Type Dump... writes all of them)" in text
+        assert text.count("\n") < report.MAX_REPORT_ENTRIES + 200
+    assert type_dump(analysis).count("extension NSThing : m.P {}") == 50_000
+
+
+def test_the_report_budget_is_shared_by_every_section(monkeypatch):
+    monkeypatch.setattr(report, "MAX_REPORT_LINES", 300)
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    for index in range(20):
+        b.struct(f"m.T{index}", main, [("a", [b"Si"], 0)])
+    protocol = b.protocol("m.P", main)
+    many_conformances(b, 500, protocol, 2, b.cstring("NSThing"))
+    fx = b.build()
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    for text in (markdown_report(analysis, "T", "x"), plaintext_report(analysis, "T", "x")):
+        listed = text.count("extension NSThing : m.P {}")
+        assert 0 < listed < 300 and f"// ... {500 - listed} more conformances" in text
+        assert text.count("\n// m.T") == 20 and listed + 20 * 4 < 300
+
+
+def test_a_header_of_many_conformances_to_one_long_protocol():
+    """20,000 conformances of one type to one protocol of a 4002-character name: the declaration header joined all
+    of them before cutting it (153 MiB for one comment before)."""
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    target = b.struct("m.T", main, [])
+    protocol = b.protocol("m." + "P" * 4000, main)
+    many_conformances(b, 20_000, protocol, 0, target)
+    fx = b.build()
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    (item,) = analysis.types
+    assert len(item.conformances) == 20_000
+    comment = bounded(lambda: descriptor_comment(item), CASE_SECONDS, 2)
+    header = comment.split("\n")[0]
+    assert header == f"{report.COMMENT_PREFIX} struct m.T : m." + "P" * (report.MAX_HEADER - 15) + "..."
+
+
+def records_sharing_one_name_of_references(kind: str, count: int):
+    """``count`` field (or associated type) records whose type is one name of 256 symbolic references."""
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    target = b.struct("m.A", main, [])
+    name = b.mangled([ref(target)] * 256)
+    if kind == "fields":
+        item = b.add("fieldmd", "fields:big", bytes(16 + 12 * count), 4)
+        item.data[10:12] = (12).to_bytes(2, "little")
+        item.data[12:16] = count.to_bytes(4, "little")
+        for index in range(count):
+            b.rel(item, 16 + 12 * index + 4, name)
+    else:
+        item = b.add("assocty", "assoc:big", bytes(16 + 8 * count), 4)
+        b.rel(item, 0, b.mangled([b"Si"]))
+        b.rel(item, 4, b.mangled([b"SQ"]))
+        item.data[8:12] = count.to_bytes(4, "little")
+        item.data[12:16] = (8).to_bytes(4, "little")
+        label = b.cstring("Item", "reflstr")
+        for index in range(count):
+            b.rel(item, 16 + 8 * index, label)
+            b.rel(item, 20 + 8 * index, name)
+    return b.build(), name
+
+
+@pytest.mark.parametrize("kind, count", [("fields", 1 << 12), ("assoc", 4096)])
+def test_a_shared_name_has_its_references_collected_once(monkeypatch, kind, count):
+    """Records that share a name of 256 references walked them again for each record (9 s for 65,536 records,
+    with Cancel asked 3 times, before)."""
+    fx, name = records_sharing_one_name_of_references(kind, count)
+    walked = []
+    real_target = recover._References.target
+
+    def counting(self, source, target):
+        walked.append(source)
+        return real_target(self, source, target)
+
+    monkeypatch.setattr(recover._References, "target", counting)
+    asks = []
+    real = recover._references
+
+    def polled(run):
+        run.tick = None
+        run.should_cancel = lambda: asks.append(1) or False
+        return real(run)
+
+    monkeypatch.setattr(recover, "_references", polled)
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    assert len(walked) < 300  # the 256 references of the shared name once, and a few parents and type names
+    assert len(asks) >= count // 256
+    start = fx.addr(name)
+    assert sum(1 for source, _target in analysis.references if start < source < start + 5 * 256) == 256
+
+
+@pytest.mark.parametrize("kind", ["fields", "assoc"])
+def test_collecting_references_can_be_cancelled_inside_the_record_loops(monkeypatch, kind):
+    fx, _name = records_sharing_one_name_of_references(kind, 4096)
+    asks = []
+    real = recover._references
+
+    def cancelling(run):
+        run.tick = None
+        run.should_cancel = lambda: asks.append(1) or len(asks) > 8
+        return real(run)
+
+    monkeypatch.setattr(recover, "_references", cancelling)
+    with pytest.raises(AnalysisCancelled):
+        analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    assert len(asks) == 9
+
+
+def test_names_for_the_demangler_can_be_cancelled():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    big_field_descriptor(b, "fields:big", 4096)
+    for index in range(10):
+        desc = b.struct(f"m.T{index}", main, [], with_fields=False)
+        b.rel(b.items[desc], 16, "fields:big")
+    fx = b.build()
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols), objc_interop=fx.objc)
+    ticks = []
+
+    def tick():
+        ticks.append(1)
+        if len(ticks) > 3:
+            raise AnalysisCancelled("stop")
+
+    with pytest.raises(AnalysisCancelled):
+        pure_names(analysis, tick=tick)
+    assert len(ticks) == 4

@@ -290,3 +290,168 @@ def test_external_symbol_names_are_capped():
     assert table.full_name(fx.addr("desc:T")).startswith("<external 0x")
     assert table.full_name(fx.addr("desc:U")).startswith("<external 0x")
     assert table.full_name(fx.addr("desc:V")) == "y" * ctx.MAX_EXTERNAL_NAME + ".V"
+
+
+def test_plain_names_are_read_once_and_shared():
+    image = MemoryImage([Region(0x1000, b"Point\x00" + b"a" * 5000 + b"\x00" + b"x y  z\x00" + b"ab")])
+    strings = ctx.CStringCache(image)
+    first = strings.read(0x1000)
+    assert first == ("Point", False) and strings.read(0x1000) is first and len(strings) == 1
+    assert strings.chars == 5
+    for _ in range(2):
+        with pytest.raises(LimitError, match="longer than 4096"):
+            strings.read(0x1006)
+        with pytest.raises(ParseError, match="unterminated") as info:
+            strings.read(0x1000 + 6 + 5001 + 7)
+        assert not isinstance(info.value, LimitError)
+    words, more = strings.words(0x1000 + 6 + 5001, 2)
+    assert (words, more) == (("x", "y"), 1) and strings.words(0x1000 + 6 + 5001, 2)[0] is words
+    everything, none = strings.words(0x1000 + 6 + 5001, 5)
+    assert everything == ("x", "y", "z") and none == 0 and strings.words(0x1000 + 6 + 5001, 9)[0] is everything
+    assert ctx.read_cstring(image, 0x1000) == ("Point", False) and ctx.read_cstring(image, 0x1000, strings) is first
+
+
+def test_plain_names_past_the_character_budget(monkeypatch):
+    monkeypatch.setattr(ctx, "MAX_STRING_CHARS", 8)
+    image = MemoryImage([Region(0x1000, b"abcde\x00fghij\x00k\x00")])
+    strings = ctx.CStringCache(image)
+    assert strings.read(0x1000)[0] == "abcde"
+    for _ in range(2):  # remembered
+        with pytest.raises(LimitError, match="longer than 8 characters in all"):
+            strings.read(0x1006)
+    assert strings.read(0x100C)[0] == "k" and strings.chars == 6
+
+
+def test_objc_class_names():
+    assert ctx.objc_class_name("_OBJC_CLASS_$_NSView") == "NSView"
+    assert ctx.objc_class_name("OBJC_CLASS_$_NSView") == "NSView"
+    assert ctx.objc_class_name("NSView") == "NSView" and ctx.objc_class_name("$s4main1TVMn") == "$s4main1TVMn"
+
+
+def test_the_table_reads_plain_names_through_its_cache():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    shared = b.cstring("Shared")
+    for index in range(3):
+        item = b._context(f"desc:T{index}", STRUCT, main, 28)
+        b.rel(item, 8, shared)
+    fx = b.build()
+    strings = ctx.CStringCache(fx.image)
+    table = ContextTable(fx.image, strings=strings)
+    names = [table.get(fx.addr(f"desc:T{index}")).name for index in range(3)]
+    assert names == ["Shared"] * 3 and names[0] is names[1] is names[2] and table.strings is strings
+    assert [table.full_name(fx.addr(f"desc:T{index}")) for index in range(3)] == ["m.Shared"] * 3
+    assert len(parse_context(fx.image, fx.addr("desc:T0")).name) == 6  # without a cache too
+
+
+def test_associated_type_names_are_capped_by_the_requirements():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    b.protocol("m.P", main, [f"A{index}" for index in range(300)], requirements=1000)
+    b.protocol("m.Q", main, ["A", "B"], requirements=1)
+    fx = b.build()
+    table = ContextTable(fx.image)
+    p = table.get(fx.addr("desc:m.P"))
+    assert len(p.associated_type_names) == ctx.MAX_ASSOCIATED_TYPE_NAMES and p.more_associated_types == 44
+    q = parse_context(fx.image, fx.addr("desc:m.Q"))  # without a cache
+    assert q.associated_type_names == ("A",) and q.more_associated_types == 1
+
+
+def test_an_extension_is_rendered_once_for_every_type_in_it(monkeypatch):
+    rendered = []
+    real = ctx.render
+
+    def counting(name, resolve=None):
+        rendered.append(name.address)
+        return real(name, resolve)
+
+    monkeypatch.setattr(ctx, "render", counting)
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    target = b.struct("m.Target", main, [])
+    extension = b.extension(main, [ref(target)], "ext:target")
+    for index in range(5):
+        b.struct(f"m.C{index}", extension, [])
+    fx = b.build()
+    table = ContextTable(fx.image)
+    names = [table.full_name(fx.addr(f"desc:m.C{index}")) for index in range(5)]
+    assert names == [f"m.Target.C{index}" for index in range(5)] and len(rendered) == 1
+    assert table.rendered == 5  # one direct reference: five bytes
+
+
+def test_extension_text_that_depends_on_the_request_is_kept_for_that_request_only(monkeypatch):
+    """A reference back into the chain renders as (cycle) only while that chain is being named."""
+    rendered = []
+    real = ctx.render
+
+    def counting(name, resolve=None):
+        rendered.append(name.address)
+        return real(name, resolve)
+
+    monkeypatch.setattr(ctx, "render", counting)
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    extension = b.extension(main, [ref("desc:m.Loop")], "ext:loop")
+    b.struct("m.Loop", extension, [])
+    b.struct("m.Other", extension, [])
+    fx = b.build()
+    table = ContextTable(fx.image)
+    assert table.full_name(fx.addr("desc:m.Loop")) == "(cycle).Loop"
+    assert table.full_name(fx.addr("desc:m.Other")) == "(cycle).Loop.Other"  # rendered again: not settled before
+    assert table.full_name(fx.addr("ext:loop")) == "(cycle).Loop"
+    assert len(rendered) == 2  # the second rendering resolved Loop to its kept name, so it is kept for good
+
+
+def test_long_parent_chains_are_joined_only_as_far_as_the_cap():
+    b = SwiftImageBuilder()
+    parent = b.module("m")
+    shared = b.cstring("L" * 4000)
+    for depth in range(60):
+        label = f"desc:P{depth}"
+        item = b._context(label, STRUCT, parent, 28)
+        b.rel(item, 8, shared)
+        parent = label
+    item = b._context("desc:T", STRUCT, parent, 28)
+    b.rel(item, 8, b.cstring("T"))
+    fx = b.build()
+    name = ContextTable(fx.image).full_name(fx.addr("desc:T"))
+    whole = ".".join(["m"] + ["L" * 4000] * 60 + ["T"])
+    assert name == whole[:ctx.MAX_NAME - 3] + "..."
+    assert ctx._join(["T", "b", "a"]) == "a.b.T" and ctx._join([]) == ""
+
+
+def test_an_extension_that_depends_on_the_request_is_rendered_once_in_it(monkeypatch):
+    """X extends a type whose name is not complete, so its text is kept for one request only; within that request
+    every type in X reuses it."""
+    rendered = []
+    real = ctx.render
+
+    def counting(name, resolve=None):
+        rendered.append(name.address)
+        return real(name, resolve)
+
+    monkeypatch.setattr(ctx, "render", counting)
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    unrenderable = b.extension(main, [b"x"], "ext:F")
+    b.struct("m.U", unrenderable, [])
+    extension = b.extension(main, [ref("desc:m.U")], "ext:X")
+    b.struct("m.C1", extension, [])
+    b.struct("m.C2", extension, [])
+    outer = b.extension(main, [ref("desc:m.C1"), ref("desc:m.C2")], "ext:Y")
+    b.struct("m.T", outer, [])
+    fx = b.build()
+    table = ContextTable(fx.image)
+    assert table.full_name(fx.addr("desc:m.T")) == "(extension).T"
+    x = table.get(fx.addr("ext:X")).extended.address
+    assert rendered.count(x) == 1 and len(rendered) == 3  # Y, X once for both of its types, and F
+    assert table.full_name(fx.addr("desc:m.C2")) == "(extension).U.C2"  # kept for good: its text rendered
+
+
+def test_the_render_budget_without_a_warning_callback(monkeypatch):
+    monkeypatch.setattr(ctx, "MAX_RENDER_BYTES", 3)
+    fx = zoo()
+    table = ContextTable(fx.image)
+    assert table.render_name(MangledName(0, b"Si")) == "Swift.Int" and table.rendered == 2
+    assert table.render_name(MangledName(0, b"Si")) is None and table.rendered == 2
+    assert table.full_name(fx.addr("desc:Swift.Int.Helper")) == "(extension).Helper"

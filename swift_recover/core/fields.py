@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, List, Mapping, Optional, Tuple
 
-from .context import decode_name
+from .context import CStringCache, read_cstring
 from .errors import LimitError, ParseError
-from .image import MAX_CSTRING, MemoryImage
+from .image import MemoryImage
 from .mangled import MangledName, NameCache, read_name
 
 __all__ = ["FIELD_KINDS", "FieldDescriptor", "FieldRecord", "MAX_FIELDS", "parse_field_descriptor",
@@ -83,7 +83,8 @@ def _mangled(image: MemoryImage, field: int, names: Optional[NameCache]) -> Tupl
 
 def parse_field_descriptor(image: MemoryImage, addr: int, names: Optional[NameCache] = None,
                            tick: Optional[Callable[[], None]] = None, *, allow_unknown_kind: bool = False,
-                           max_records: Optional[int] = None) -> FieldDescriptor:
+                           max_records: Optional[int] = None,
+                           strings: Optional[CStringCache] = None) -> FieldDescriptor:
     """Parse the field descriptor at ``addr``.
 
     The record size must be 12 to 64 bytes (records are stepped by it), the
@@ -92,8 +93,9 @@ def parse_field_descriptor(image: MemoryImage, addr: int, names: Optional[NameCa
     has left.  A record whose name or type cannot be read keeps its place
     with the problem in ``error``.  An unknown ``FieldDescriptorKind`` is a
     ``ParseError`` unless ``allow_unknown_kind`` (its size does not depend on
-    the kind).  Mangled names are read through ``names`` when it is given;
-    ``tick`` is called while the records are read.
+    the kind).  Mangled names are read through ``names`` and field names
+    through ``strings`` when they are given (records that share a name then
+    share one ``str``); ``tick`` is called while the records are read.
     """
     if addr % 4:
         raise ParseError("field descriptor is not 4-byte aligned", addr)
@@ -127,7 +129,7 @@ def parse_field_descriptor(image: MemoryImage, addr: int, names: Optional[NameCa
         try:
             name_at = image.rel_direct(at + 8, nullable=True)
             if name_at is not None:
-                name, bad = decode_name(image.cstring(name_at, MAX_CSTRING))
+                name, bad = read_cstring(image, name_at, strings)
                 if bad:
                     error = error or "field name is not valid UTF-8"
         except ParseError as exc:
@@ -137,7 +139,8 @@ def parse_field_descriptor(image: MemoryImage, addr: int, names: Optional[NameCa
 
 
 def walk_fieldmd(image: MemoryImage, start: int, end: int, tick: Optional[Callable[[], None]] = None,
-                 names: Optional[NameCache] = None) -> Tuple[List[FieldDescriptor], List[str]]:
+                 names: Optional[NameCache] = None,
+                 strings: Optional[CStringCache] = None) -> Tuple[List[FieldDescriptor], List[str]]:
     """Every field descriptor laid out back to back in ``start..end``.
 
     A descriptor of an unknown kind is kept (shown as ``kind N``): its size
@@ -152,7 +155,8 @@ def walk_fieldmd(image: MemoryImage, start: int, end: int, tick: Optional[Callab
         if tick is not None:
             tick()
         try:
-            descriptor = parse_field_descriptor(image, pos, names, tick, allow_unknown_kind=True)
+            descriptor = parse_field_descriptor(image, pos, names, tick, allow_unknown_kind=True,
+                                                strings=strings)
         except ParseError as exc:
             warnings.append(f"the field descriptors at {start:#x} could not be read past {pos:#x}: {exc}")
             break

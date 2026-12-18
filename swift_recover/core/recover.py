@@ -9,7 +9,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 from .conformances import (DIRECT_OBJC_CLASS_NAME, INDIRECT_OBJC_CLASS, MAX_LIST_ENTRIES, AssocTypeDescriptor,
                            Conformance, TypeRecord, decode_conformance_record, decode_protocol_record,
                            decode_type_record, parse_conformance, walk_assocty, walk_records)
-from .context import CLASS, ENUM, EXTENSION, MODULE, PROTOCOL, STRUCT, ContextDescriptor, ContextTable
+from .context import (CLASS, ENUM, EXTENSION, MODULE, PROTOCOL, STRUCT, ContextDescriptor, ContextTable,
+                      CStringCache, objc_class_name)
 from .errors import AnalysisCancelled, LimitError, ParseError, cancel_poll
 from .fields import FieldDescriptor, FieldRecord, parse_field_descriptor, walk_fieldmd
 from .image import MemoryImage, Target
@@ -190,7 +191,8 @@ class _Run:
         self.analysis = analysis
         self.tick = cancel_poll(should_cancel)
         self.names = NameCache(image)
-        self.table = ContextTable(image, self.names, self.tick)
+        self.strings = CStringCache(image)
+        self.table = ContextTable(image, self.names, self.tick, self.strings, analysis.warn)
         self.should_cancel = should_cancel
         self.progress = progress
         self.by_address: Dict[int, SwiftType] = {}
@@ -372,7 +374,7 @@ class _FieldIndex:
         else:
             try:
                 result = parse_field_descriptor(self.run.image, address, self.run.names, self.run.tick,
-                                                max_records=self.left)
+                                                max_records=self.left, strings=self.run.strings)
                 self.left -= len(result.records)
             except ParseError as exc:
                 result = str(exc)
@@ -399,7 +401,7 @@ def _fields(run: _Run) -> None:
     analysis = run.analysis
     walked: List[FieldDescriptor] = []
     for start, end in analysis.ranges.get("fieldmd", []):
-        found_list, warnings = walk_fieldmd(run.image, start, end, run.tick, run.names)
+        found_list, warnings = walk_fieldmd(run.image, start, end, run.tick, run.names, run.strings)
         walked += found_list
         for text in warnings:
             analysis.warn(text)
@@ -445,6 +447,10 @@ def _protocol_target(run: _Run, target: Optional[Target]) -> Tuple[str, Optional
     if known is None:
         known = run.protocols[target.address] = SwiftProtocol(descriptor, run.table.full_name(target.address))
         run.analysis.protocols.append(known)
+        if descriptor.more_associated_types:
+            name = known.full_name
+            run.analysis.warn(lambda: f"the protocol {name} names {descriptor.more_associated_types} associated "
+                                      f"types more than the {len(descriptor.associated_type_names)} kept")
     return known.full_name, target.address
 
 
@@ -469,7 +475,8 @@ def _conforming_type(run: _Run, conformance: Conformance) -> Tuple[str, Optional
     if conformance.type_kind == INDIRECT_OBJC_CLASS:
         if target.address is None:
             return run.table.external_name(target), None
-        return run.image.name_at(target.address) or f"<ObjC class {target.address:#x}>", None
+        symbol = run.image.name_at(target.address)  # a class of this image: named as an imported one is
+        return (objc_class_name(symbol) if symbol else f"<ObjC class {target.address:#x}>"), None
     if target.address is None:
         return run.table.external_name(target), None
     descriptor = run.table.try_get(target.address)
@@ -488,7 +495,7 @@ def _conformances(run: _Run) -> None:
             continue
         seen.add(address)
         try:
-            conformance = parse_conformance(run.image, address)
+            conformance = parse_conformance(run.image, address, run.strings)
         except ParseError as exc:
             analysis.warn(f"the conformance descriptor at {address:#x} could not be read: {exc}")
             continue
@@ -514,7 +521,7 @@ def _assoc(run: _Run) -> None:
     for item in analysis.types:
         by_name.setdefault(item.full_name, item)
     for start, end in analysis.ranges.get("assocty", []):
-        found, warnings = walk_assocty(run.image, start, end, run.tick, run.names)
+        found, warnings = walk_assocty(run.image, start, end, run.tick, run.names, run.strings)
         for text in warnings:
             analysis.warn(text)
         for index, descriptor in enumerate(found):
@@ -562,10 +569,18 @@ def _layouts(run: _Run, options: RecoverOptions) -> None:
 
 
 class _References:
+    """The ``(source, target)`` pairs of one analysis, each once.
+
+    The references a mangled name holds depend only on its address, so they
+    are collected the first time the name is seen, however many records
+    share it.
+    """
+
     def __init__(self, image: MemoryImage) -> None:
         self.image = image
         self.pairs: List[Tuple[int, int]] = []
         self.seen: Set[Tuple[int, int]] = set()
+        self.named: Set[int] = set()
 
     @property
     def full(self) -> bool:
@@ -574,6 +589,16 @@ class _References:
     def add(self, source: int, target: Optional[int]) -> None:
         if target is None or self.full or not self.image.mapped(target):
             return
+        self._pair(source, target)
+
+    def add_code(self, source: int, target: Optional[int]) -> None:
+        """A reference to code (a metadata accessor): kept although the image leaves the code sections out (the
+        adapter checks that the view has the address)."""
+        if target is None or self.full:
+            return
+        self._pair(source, target)
+
+    def _pair(self, source: int, target: int) -> None:
         pair = (source, target)
         if pair not in self.seen:
             self.seen.add(pair)
@@ -592,8 +617,9 @@ class _References:
             self.add(source, target.slot if target.slot is not None else target.address)
 
     def name(self, name: Optional[MangledName]) -> None:
-        if name is None:
+        if name is None or name.address in self.named:
             return
+        self.named.add(name.address)
         for ref in name.refs:
             if ref.kind <= 0x17 and ref.at:
                 self.target(ref.at, ref.target)
@@ -620,7 +646,7 @@ def _references(run: _Run) -> List[Tuple[int, int]]:
         if descriptor.kind == PROTOCOL:
             refs.relative(descriptor.address + 20)
         if descriptor.is_type:
-            refs.add(descriptor.address + 12, descriptor.access_function)
+            refs.add_code(descriptor.address + 12, descriptor.access_function)
             refs.add(descriptor.address + 16, descriptor.fields)
             if descriptor.kind == CLASS:
                 refs.relative(descriptor.address + 20)
@@ -634,7 +660,11 @@ def _references(run: _Run) -> List[Tuple[int, int]]:
         refs.relative(descriptor.address + 4)
         refs.name(descriptor.type_name)
         refs.name(descriptor.superclass)
-        for record in descriptor.records:
+        for position, record in enumerate(descriptor.records):
+            if not position & 255:
+                if refs.full:
+                    return refs.pairs
+                run.check(0)
             refs.relative(record.address + 4)
             refs.relative(record.address + 8)
             refs.name(record.type)
@@ -656,6 +686,10 @@ def _references(run: _Run) -> List[Tuple[int, int]]:
         refs.name(descriptor.conforming)
         refs.name(descriptor.protocol)
         for index in range(len(descriptor.records)):
+            if not index & 255:
+                if refs.full:
+                    return refs.pairs
+                run.check(0)
             at = descriptor.address + 16 + index * descriptor.record_size
             refs.relative(at)
             refs.relative(at + 4)
@@ -686,24 +720,49 @@ def _stats(run: _Run) -> Dict[str, int]:
     }
 
 
-def pure_names(analysis: SwiftAnalysis, limit: int = MAX_PURE_NAMES) -> List[str]:
-    """The distinct pure-text names this renderer could not render (for Binary Ninja's demangler)."""
+def pure_names(analysis: SwiftAnalysis, limit: int = MAX_PURE_NAMES,
+               tick: Optional[Callable[[], None]] = None) -> List[str]:
+    """The distinct pure-text names this renderer could not render (for Binary Ninja's demangler).
+
+    Types that point at one field descriptor share its records, and the
+    records each list holds are looked at once, so the work follows the
+    records of the image, not types times records.  ``tick`` (a
+    cancellation poll that may raise) is called for every type and every
+    256 records.
+    """
     found: Dict[str, None] = {}
+    visited: Set[int] = set()
 
     def add(text: TypeText) -> bool:
         if text.text is None and text.pure is not None and text.pure not in found:
             found[text.pure] = None
         return len(found) < limit
 
+    def add_all(key: int, texts: Iterable[TypeText]) -> bool:
+        if key in visited:
+            return True
+        visited.add(key)
+        for index, text in enumerate(texts):
+            if tick is not None and not index & 255:
+                tick()
+            if not add(text):
+                return False
+        return True
+
     for item in analysis.types:
+        if tick is not None:
+            tick()
         if not add(item.superclass):
             break
-        if not all(add(info.type) for info in item.fields):
+        if not add_all(id(item.fields), (info.type for info in item.fields)):
             break
     for other in analysis.orphan_field_descriptors:
-        if not (add(other.name) and all(add(info.type) for info in other.fields)):
+        if not (add(other.name) and add_all(id(other.fields), (info.type for info in other.fields))):
             break
     for info in analysis.assoc_types:
-        if not (add(info.conforming) and add(info.protocol) and all(add(t) for _n, t in info.records)):
+        if tick is not None:
+            tick()
+        if not (add(info.conforming) and add(info.protocol) and
+                add_all(id(info.records), (text for _name, text in info.records))):
             break
     return list(found)[:limit]

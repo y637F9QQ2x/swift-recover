@@ -163,7 +163,8 @@ def test_raw_text_and_pure_text():
     ("$sSoMXM", ("__C", "MXM", "module")),
     ("$sxxMXM", (None, "MXM", "module")),
     ("$s4main3BoxVyxGMn", (None, "Mn", "type")),
-    ("$s3Lib7HelpersPMp", ("Lib.Helpers", "Mp", "protocol")),
+    ("$s3Lib7HelpersMp", ("Lib.Helpers", "Mp", "protocol")),
+    ("$s3Lib7HelpersPMp", ("Lib.Helpers", "Mp", "protocol")),  # the P form, accepted as well
     ("$sAAMp", (None, "Mp", "protocol")),
     ("$S4main5PointVMn", ("main.Point", "Mn", "struct")),
 ])
@@ -273,3 +274,49 @@ def test_name_cache_reads_each_address_once_and_remembers_failures(monkeypatch):
         assert not isinstance(info.value, LimitError)
     assert calls == [0x1003, 0x1000 + 3 + 5001]
     assert mangled.read_name(image, 0x1000, cache) is first and mangled.read_name(image, 0x1000).raw == b"Si"
+
+
+#: Protocols in a protocol list as the compiler mangles them (``protocol ::= context decl-name``, no ``P``), with
+#: the ``P`` form kept as an accepted extra.
+PROTOCOL_FORMS = [
+    (b"s5Error_p", "any Swift.Error"), (b"s5Error_pSg", "(any Swift.Error)?"),
+    (b"So8NSCoding_p", "any NSCoding"), (b"So8NSCoding_pSg", "(any NSCoding)?"),
+    (b"s5Error_Xl", "any Swift.Error & AnyObject"), (b"7SwiftUI4View_p", "any SwiftUI.View"),
+    (b"s5Error_So8NSCodingp", "any Swift.Error & NSCoding"), (b"SaySo8NSCoding_pG", "[any NSCoding]"),
+    (b"4main5OuterV5Inner_p", "any main.Outer.Inner"), (b"SDySSs5Error_pG", "[Swift.String : any Swift.Error]"),
+    (b"s5ErrorP_p", "any Swift.Error"),
+]
+
+
+@pytest.mark.parametrize("raw, expected", PROTOCOL_FORMS)
+def test_protocols_without_the_p_suffix_in_existentials(raw, expected):
+    assert text(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [b"5Error_p", b"Si_p", b"SaySiG_p", b"_s5Errorp", b"s5Error_", b"y5Error_p",
+                                 b"4main3BoxVySiG5Inner_p"])
+def test_protocol_lists_that_are_not_protocols(raw):
+    assert text(raw) is None
+
+
+def test_a_symbolic_reference_beside_a_protocol_without_p():
+    assert render(with_refs([b"s6ResultOy", 0x100, b"s5Error_pG"]), resolver) == \
+        "Swift.Result<main.Point, any Swift.Error>"
+    assert render(with_refs([0x200, b"_s5Errorp"]), resolver) == "any main.Container & Swift.Error"
+
+
+@pytest.mark.parametrize("symbol, expected", [
+    ("$ss5ErrorMp", ("Swift.Error", "Mp", "protocol")),
+    ("_$ss5ErrorMp", ("Swift.Error", "Mp", "protocol")),
+    ("$s7SwiftUI4ViewMp", ("SwiftUI.View", "Mp", "protocol")),
+    ("$ss9CodingKeyMp", ("Swift.CodingKey", "Mp", "protocol")),
+    ("$s3Lib7HelpersMp", ("Lib.Helpers", "Mp", "protocol")),
+    ("$sSo8NSCodingMp", ("NSCoding", "Mp", "protocol")),
+    ("$s4main5OuterV5InnerMp", ("main.Outer.Inner", "Mp", "protocol")),
+    ("$s5ErrorMp", (None, "Mp", "protocol")),
+    ("$ss5ErrorMn", (None, "Mn", "type")),
+])
+def test_symbol_type_of_protocol_descriptors(symbol, expected):
+    """``protocol Mp``: the descriptor symbol of a protocol has no ``P`` after its name (the ``P`` form above is an
+    accepted extra)."""
+    assert tuple(symbol_type(symbol)) == expected

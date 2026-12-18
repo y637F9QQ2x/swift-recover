@@ -278,18 +278,25 @@ class _Task(bn.BackgroundTaskThread):
         entry = _cached(self.bv)
         if entry is None:
             self._progress("Reading the view")
+            # The layout the analysis reads, taken before reading it: when the segments or sections change while
+            # the analysis runs, it describes the old layout and is used for this command only, not cached.
+            key = _layout_key(self.bv)
             names, symbols = adapter.symbol_names(self.bv, self._cancelled)
             image = adapter.image_from_view(self.bv, names, cancelled=self._cancelled)
             sections = locate(adapter.section_list(self.bv), symbols)
             analysis = analyze(image, sections, objc_interop=adapter.objc_interop(self.bv),
                                options=RecoverOptions(), progress=self._progress, should_cancel=self._cancelled)
-            entry = _Cached(_layout_key(self.bv), analysis)
-            _cache(self.bv, entry)
+            entry = _Cached(key, analysis)
+            if _layout_key(self.bv) == key:
+                _cache(self.bv, entry)
+            else:
+                adapter.log("debug", "the segments or sections changed during the analysis; it is not kept")
         analysis = entry.analysis
         if self.options.use_demangler:
             if entry.display is None:
                 self._progress("Demangling type names")
-                entry.display = adapter.demangle_names(self.bv, pure_names(analysis), self._cancelled)
+                entry.display = adapter.demangle_names(self.bv, pure_names(analysis, tick=self._tick()),
+                                                       self._cancelled)
             self.display = dict(entry.display)
         for warning in analysis.warnings[:20]:
             adapter.log("warn", warning)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from swift_recover.core.context import CStringCache
 from swift_recover.core.errors import LimitError, ParseError
 from swift_recover.core.fields import FIELD_KINDS, parse_field_descriptor, walk_fieldmd
 from swift_recover.core.image import MemoryImage, Region
@@ -155,3 +156,26 @@ def test_record_budget_names_cache_and_polling():
     assert len(descriptor.records) == 200 and len(ticks) == 4
     again = parse_field_descriptor(fx.image, fx.addr(label), names)
     assert all(a.type is b.type for a, b in zip(descriptor.records, again.records))
+
+
+def test_records_that_share_a_name_share_one_string():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    b.struct("m.A", main, [("a", [b"Si"], 0), ("b", [b"Si"], 0), ("c", [b"Si"], 0)])
+    b.struct("m.B", main, [("z", [b"Si"], 0)])
+    shared = next(target for offset, _kind, target, _addend in b.items["fields:m.A"].fixups if offset == 24)
+    for label in ("fields:m.A", "fields:m.B"):  # every record names the first one's string
+        item = b.items[label]
+        item.fixups = [(offset, kind, shared if offset >= 24 and (offset - 24) % 12 == 0 else target, addend)
+                       for offset, kind, target, addend in item.fixups]
+    fx = b.build()
+    strings = CStringCache(fx.image)
+    a = parse_field_descriptor(fx.image, fx.addr("fields:m.A"), strings=strings)
+    again = parse_field_descriptor(fx.image, fx.addr("fields:m.B"), strings=strings)
+    names = [record.name for record in a.records + again.records]
+    assert names == ["a"] * 4 and len({id(name) for name in names}) == 1 and len(strings) == 1
+    start, end = next((s, e) for n, s, e in fx.sections if n == "__swift5_fieldmd")
+    walked, _warnings = walk_fieldmd(fx.image, start, end, strings=strings)
+    assert all(record.name is names[0] for descriptor in walked for record in descriptor.records)
+    plain = parse_field_descriptor(fx.image, fx.addr("fields:m.A"))  # without a cache: equal, not shared
+    assert [record.name for record in plain.records] == ["a"] * 3

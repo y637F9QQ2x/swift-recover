@@ -13,9 +13,10 @@ standard substitutions (``S`` + KNOWN-TYPE-KIND, ``Sc`` + KNOWN-TYPE-KIND-2,
 ``S`` NATURAL KIND), ``Sg`` optionals, the modules ``s``/``So``/``SC``,
 identifiers with ``V``/``C``/``O``/``P``, single-level bound generics
 ``y ... G`` (with ``[T]``, ``[K : V]`` and ``T?`` sugar), ``yp`` (Any),
-``yXl`` (AnyObject), protocol existentials ``P_p``, ``yt`` (the empty
-tuple), builtins, ``Xw``/``Xo``/``Xu`` reference storage and ``m``
-metatypes.  Anything else (``A`` substitutions, function types, tuples with
+``yXl`` (AnyObject), protocol existentials ``P_p`` (a protocol in a list is
+also the bare ``context decl-name`` form, ``s5Error_p``, as the compiler
+mangles it), ``yt`` (the empty tuple), builtins, ``Xw``/``Xo``/``Xu``
+reference storage and ``m`` metatypes.  Anything else (``A`` substitutions, function types, tuples with
 elements, nested generic levels, generic parameters, word-substituted or
 punycode identifiers) renders as ``None``.  A symbolic reference is never
 re-mangled into text, because modules are substitution candidates and text
@@ -363,6 +364,26 @@ class _Machine:
         value = self.stack.pop()[1]
         return value if isinstance(value, str) else None
 
+    def pop_protocol(self) -> Optional[Shape]:
+        """Pop a protocol as ``Demangler::popProtocol`` does: a protocol entry, or the ``context decl-name`` pair
+        that ``protocol ::= context decl-name`` mangles without a ``P`` (``s5Error`` in ``s5Error_p``)."""
+        if self.top() == "proto":
+            return self.pop_shape("proto")
+        if self.top() != "ident" or len(self.stack) < 2:
+            return None
+        tag, context = self.stack[-2]
+        if tag in ("ident", "module"):
+            context_text = str(context)
+        elif isinstance(context, Shape) and not context.generic and \
+                context.kind in ("struct", "class", "enum", "protocol"):
+            context_text = context.nominal or context.text
+        else:
+            return None
+        ident = str(self.stack.pop()[1])
+        self.stack.pop()
+        text = _qualify(context_text, ident)
+        return Shape(text, "protocol", text)
+
     def protocol_list(self, kind: str) -> Optional[Shape]:
         """Pop a protocol list (``y``, or ``P1 _ P2 ...``) and build an existential of ``kind``."""
         if self.take("list"):
@@ -372,7 +393,7 @@ class _Machine:
         protocols: List[Shape] = []
         while True:
             first = self.take("marker")
-            shape = self.pop_shape("proto")
+            shape = self.pop_protocol()
             if shape is None:
                 return None
             protocols.append(shape)
@@ -572,8 +593,9 @@ def symbol_type(raw_symbol: str) -> Optional[SymbolInfo]:
     """What a Swift symbol names: ``$s4main5PointVMn`` is the nominal type descriptor of ``main.Point``.
 
     Handles the suffixes ``Mn`` (nominal type descriptor), ``Mp`` (protocol
-    descriptor), ``N`` (type metadata), ``WV`` (value witness table) and
-    ``MXM`` (module descriptor); a leading ``_`` (Mach-O) is ignored.
+    descriptor, ``$ss5ErrorMp``: the protocol name has no ``P``), ``N`` (type
+    metadata), ``WV`` (value witness table) and ``MXM`` (module descriptor);
+    a leading ``_`` (Mach-O) is ignored.
     ``None`` for any other name.  ``text`` is ``None`` when the type is
     outside the rendered subset.
     """
@@ -593,6 +615,10 @@ def symbol_type(raw_symbol: str) -> Optional[SymbolInfo]:
     if suffix == "MXM":
         return SymbolInfo(_module_text(data), suffix, "module")
     shape = render_shape(MangledName(0, data, ()))
+    if shape is None and suffix == "Mp":
+        # A protocol descriptor is ``protocol Mp`` with ``protocol ::= context decl-name``: no ``P`` follows the
+        # name (``$ss5ErrorMp``), so the name is reduced as a protocol, as the ``P`` suffix would reduce it.
+        shape = render_shape(MangledName(0, data + b"P", ()))
     if shape is None:
         return SymbolInfo(None, suffix, "protocol" if suffix == "Mp" else "type")
     return SymbolInfo(shape.text, suffix, shape.kind)

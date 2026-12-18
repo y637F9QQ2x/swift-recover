@@ -206,3 +206,71 @@ def test_reports_poll_for_cancellation():
     assert after_markdown >= 2 * len(analysis.types) and len(ticks) >= 3 * after_markdown // 2
     lines = ["a`b", "``x```y", "plain"] * 2000
     assert report._fence(lines, lambda: ticks.append(1)) == "````"
+
+
+def test_headers_name_each_protocol_once():
+    fx, analysis = zoo_analysis()
+    point = analysis.type_at(fx.addr("desc:main.Point"))
+    point.conformances = point.conformances * 500
+    assert declaration_lines(point)[1] == "struct main.Point : Swift.Equatable, main.Container {"
+    long = dataclasses.replace(point.conformances[0], protocol_name="m." + "Q" * 5000)
+    point.conformances = [long] * 3 + point.conformances
+    header = declaration_lines(point)[1]
+    assert header == "struct main.Point : m." + "Q" * (report.MAX_HEADER - 22) + "..."
+
+
+def test_protocols_list_at_most_64_associated_types():
+    fx, analysis = zoo_analysis()
+    (protocol,) = analysis.protocols
+    names = tuple(f"A{index}" for index in range(100))
+    protocol.descriptor = dataclasses.replace(protocol.descriptor, associated_type_names=names)
+    lines = report.protocol_lines(protocol)
+    assert lines[2:2 + report.MAX_ASSOCIATED_LINES] == [f"    associatedtype A{index}" for index in range(64)]
+    assert lines[-2:] == ["    // ... 36 more associated types", "}"]
+    protocol.descriptor = dataclasses.replace(protocol.descriptor, associated_type_names=names[:3],
+                                              more_associated_types=5)
+    assert report.protocol_lines(protocol)[-2:] == ["    // ... 5 more associated types", "}"]
+
+
+def test_reports_cap_the_fields_and_typealiases_of_a_type():
+    fx, analysis = zoo_analysis()
+    point = analysis.type_at(fx.addr("desc:main.Point"))
+    record = point.fields[0].record
+    point.fields = tuple(FieldInfo(dataclasses.replace(record, name=f"f{i}"), TypeText(None, "Swift.Int"))
+                         for i in range(300))
+    assoc = point.assoc[0]
+    assoc.records = tuple((f"T{i}", TypeText(None, "Swift.Int")) for i in range(300))
+    lines = declaration_lines(point, fields=report.MAX_REPORT_FIELDS)
+    assert sum(line.startswith("    var f") for line in lines) == 256
+    assert sum(line.startswith("    typealias T") for line in lines) == 256
+    assert "    // ... 44 more fields or cases (Save Type Dump... writes all of them)" in lines
+    assert "    // ... 44 more typealiases (Save Type Dump... writes all of them)" in lines
+    markdown = markdown_report(analysis, "T", "zoo")
+    assert "    var f255: Swift.Int" in markdown and "    var f256: Swift.Int" not in markdown
+    assert "44 more fields or cases" in markdown and "44 more typealiases" in markdown
+    dump = type_dump(analysis)
+    assert "    var f299: Swift.Int" in dump and "more fields or cases" not in dump
+    comment = descriptor_comment(point).split("\n")
+    assert len(comment) == MAX_COMMENT_LINES and comment[-1].endswith("more lines (see the report)")
+
+
+def test_reports_cap_the_records_of_associated_types_of_other_types():
+    fx, analysis = zoo_analysis()
+    loose = analysis.assoc_types[1]  # Swift.Int : main.Container, of no type of the image
+    assert loose.type_descriptor is None
+    loose.records = tuple((f"T{i}", TypeText(None, "Swift.Int")) for i in range(300))
+    for text in (markdown_report(analysis, "T", "zoo"), plaintext_report(analysis, "T", "zoo")):
+        assert "    typealias T255 = Swift.Int" in text and "    typealias T256 = Swift.Int" not in text
+        assert "    // ... 44 more typealiases (Save Type Dump... writes all of them)" in text
+    assert "    typealias T299 = Swift.Int" in type_dump(analysis)
+
+
+def test_reports_stop_at_the_line_budget(monkeypatch):
+    fx, analysis = zoo_analysis()
+    monkeypatch.setattr(report, "MAX_REPORT_LINES", 12)
+    for text in (markdown_report(analysis, "T", "zoo"), plaintext_report(analysis, "T", "zoo")):
+        assert "struct main.Point : Swift.Equatable, main.Container {" in text and "class main.Animal" not in text
+        assert "11 more types are not shown here; Save Type Dump... writes all of them." in text
+        assert "// ... 1 more protocols (Save Type Dump... writes all of them)" in text
+        assert "// ... 3 more conformances (Save Type Dump... writes all of them)" in text
+    assert "class main.Animal {" in type_dump(analysis)

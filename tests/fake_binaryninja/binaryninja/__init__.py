@@ -1010,6 +1010,10 @@ class BinaryView:
     def get_segment_at(self, addr: int) -> Optional[Segment]:
         return next((s for s in self._segments if s.start <= addr < s.end), None)
 
+    def is_valid_offset(self, addr: int) -> bool:
+        """Whether a segment of the view holds ``addr`` (Binary Ninja's check that an address is backed)."""
+        return self.get_segment_at(addr) is not None
+
     # -- functions
     @property
     def functions(self) -> List[Function]:

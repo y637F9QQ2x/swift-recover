@@ -5,9 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple, TypeVar
 
-from .context import decode_name
+from .context import CStringCache, read_cstring
 from .errors import LimitError, ParseError
-from .image import MAX_CSTRING, MemoryImage, Target
+from .image import MemoryImage, Target
 from .mangled import MangledName, NameCache, read_name
 
 __all__ = [
@@ -154,8 +154,9 @@ def walk_records(image: MemoryImage, start: int, end: int, decode: Callable[[Mem
     return items, warnings
 
 
-def parse_conformance(image: MemoryImage, addr: int) -> Conformance:
-    """Parse the protocol conformance descriptor at ``addr`` (all four TypeReferenceKinds)."""
+def parse_conformance(image: MemoryImage, addr: int, strings: Optional[CStringCache] = None) -> Conformance:
+    """Parse the protocol conformance descriptor at ``addr`` (all four TypeReferenceKinds; an Objective-C class name
+    is read through ``strings`` when it is given)."""
     if addr % 4:
         raise ParseError("conformance descriptor is not 4-byte aligned", addr)
     protocol = image.rel_indirectable(addr)
@@ -169,7 +170,7 @@ def parse_conformance(image: MemoryImage, addr: int) -> Conformance:
     elif kind in (INDIRECT_TYPE_DESCRIPTOR, INDIRECT_OBJC_CLASS):
         type_target = _resolve_slot(image, reference)  # type: ignore[arg-type]
     elif kind == DIRECT_OBJC_CLASS_NAME:
-        objc_name, _bad = decode_name(image.cstring(reference, MAX_CSTRING))  # type: ignore[arg-type]
+        objc_name, _bad = read_cstring(image, reference, strings)  # type: ignore[arg-type]
     else:
         raise ParseError(f"conformance of unknown type reference kind {kind}", addr)
     witness_table = image.rel_direct(addr + 8, nullable=True)
@@ -177,8 +178,10 @@ def parse_conformance(image: MemoryImage, addr: int) -> Conformance:
 
 
 def parse_assoc(image: MemoryImage, addr: int, names: Optional[NameCache] = None,
-                tick: Optional[Callable[[], None]] = None) -> AssocTypeDescriptor:
-    """Parse the associated type descriptor at ``addr`` (mangled names through ``names`` when it is given)."""
+                tick: Optional[Callable[[], None]] = None,
+                strings: Optional[CStringCache] = None) -> AssocTypeDescriptor:
+    """Parse the associated type descriptor at ``addr`` (mangled names through ``names`` and the associated type
+    names through ``strings`` when they are given)."""
     if addr % 4:
         raise ParseError("associated type descriptor is not 4-byte aligned", addr)
     remaining = image.remaining(addr)
@@ -200,14 +203,15 @@ def parse_assoc(image: MemoryImage, addr: int, names: Optional[NameCache] = None
             tick()
         at = addr + _ASSOC_HEADER + index * record_size
         name_at = image.rel_direct(at, nullable=False)
-        name, _bad = decode_name(image.cstring(name_at, MAX_CSTRING))  # type: ignore[arg-type]
+        name, _bad = read_cstring(image, name_at, strings)  # type: ignore[arg-type]
         target = image.rel_direct(at + 4, nullable=True)
         records.append((name, read_name(image, target, names) if target is not None else None))
     return AssocTypeDescriptor(addr, conforming, protocol, tuple(records), record_size)
 
 
 def walk_assocty(image: MemoryImage, start: int, end: int, tick: Optional[Callable[[], None]] = None,
-                 names: Optional[NameCache] = None) -> Tuple[List[AssocTypeDescriptor], List[str]]:
+                 names: Optional[NameCache] = None,
+                 strings: Optional[CStringCache] = None) -> Tuple[List[AssocTypeDescriptor], List[str]]:
     """Every associated type descriptor laid out back to back in ``start..end`` (stops at the first bad one)."""
     found: List[AssocTypeDescriptor] = []
     warnings: List[str] = []
@@ -216,7 +220,7 @@ def walk_assocty(image: MemoryImage, start: int, end: int, tick: Optional[Callab
         if tick is not None:
             tick()
         try:
-            descriptor = parse_assoc(image, pos, names, tick)
+            descriptor = parse_assoc(image, pos, names, tick, strings)
         except ParseError as exc:
             warnings.append(f"the associated type descriptors at {start:#x} could not be read past {pos:#x}: {exc}")
             break

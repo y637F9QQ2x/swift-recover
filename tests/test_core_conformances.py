@@ -6,6 +6,7 @@ from swift_recover.core.conformances import (DIRECT_OBJC_CLASS_NAME, DIRECT_TYPE
                                              INDIRECT_TYPE_DESCRIPTOR, decode_conformance_record,
                                              decode_protocol_record, decode_type_record, parse_assoc,
                                              parse_conformance, walk_assocty, walk_records)
+from swift_recover.core.context import CStringCache
 from swift_recover.core.errors import LimitError, ParseError
 from swift_recover.core.image import MemoryImage, Region, Target
 
@@ -174,3 +175,31 @@ def test_parse_assoc_reads_names_through_the_cache_and_polls():
     assert warnings == [] and len(found) == 2 and ticks and len(names) >= 4
     again = parse_assoc(fx.image, found[0].address, names, lambda: None)
     assert again.conforming is found[0].conforming and again.records[0][1] is found[0].records[0][1]
+
+
+def test_class_names_and_associated_type_names_are_read_through_the_cache():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    protocol = b.protocol("m.P", main)
+    first = b.conformance(protocol, 2, "NSThing")
+    second = b.conformance(protocol, 2, "NSOther")
+    name = next(target for offset, _kind, target, _addend in b.items[first].fixups if offset == 4)
+    b.items[second].fixups = [(offset, kind, name if offset == 4 else target, addend)
+                              for offset, kind, target, addend in b.items[second].fixups]
+    one = b.assoc([b"Si"], [b"SQ"], [("Item", [b"Si"]), ("Other", [b"Si"])])
+    two = b.assoc([b"SS"], [b"SQ"], [("Item", [b"Si"])])
+    label = next(target for offset, _kind, target, _addend in b.items[one].fixups if offset == 16)
+    for assoc in (one, two):
+        b.items[assoc].fixups = [(offset, kind, label if offset >= 16 and offset % 8 == 0 else target, addend)
+                                 for offset, kind, target, addend in b.items[assoc].fixups]
+    fx = b.build()
+    strings = CStringCache(fx.image)
+    a = parse_conformance(fx.image, fx.addr(first), strings)
+    c = parse_conformance(fx.image, fx.addr(second), strings)
+    assert a.objc_name == c.objc_name == "NSThing" and a.objc_name is c.objc_name
+    assert parse_conformance(fx.image, fx.addr(second)).objc_name == "NSThing"  # without a cache
+    start, end = section(fx, "__swift5_assocty")
+    found, _warnings = walk_assocty(fx.image, start, end, strings=strings)
+    names = [record_name for descriptor in found for record_name, _type in descriptor.records]
+    assert names == ["Item"] * 3 and len({id(text) for text in names}) == 1
+    assert parse_assoc(fx.image, fx.addr(one), None, None, strings).records[1][0] is names[0]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .conformances import TYPE_REFERENCE_KINDS
 from .context import CLASS, ENUM, STRUCT
@@ -13,7 +13,8 @@ from .recover import AssocInfo, ConformanceInfo, OtherFields, SwiftAnalysis, Swi
 from .structs import TypePlan, plan_types
 
 __all__ = [
-    "COMMENT_PREFIX", "MAX_COMMENT_LINES", "MAX_REPORT_TYPES", "MAX_STATE_NAME", "METADATA_FORMAT",
+    "COMMENT_PREFIX", "MAX_ASSOCIATED_LINES", "MAX_COMMENT_LINES", "MAX_REPORT_CHARS", "MAX_REPORT_ENTRIES",
+    "MAX_REPORT_FIELDS", "MAX_REPORT_LINES", "MAX_REPORT_TYPES", "MAX_STATE_NAME", "METADATA_FORMAT",
     "METADATA_VERSION", "declaration_lines", "descriptor_comment", "markdown_report", "md_escape",
     "metadata_summary", "plain", "plaintext_report", "protocol_lines", "read_state", "strip_comment", "symbol_name",
     "type_dump",
@@ -22,6 +23,19 @@ __all__ = [
 COMMENT_PREFIX = "[swift-recover]"
 MAX_COMMENT_LINES = 32
 MAX_REPORT_TYPES = 2000
+#: Most lines and characters the declarations and other sections of one report hold together (Save Type Dump...
+#: writes everything to its file).
+MAX_REPORT_LINES = 200_000
+MAX_REPORT_CHARS = 32 << 20
+#: Most entries a report lists in each other section (protocols, conformances of other types, associated types of
+#: other types, other field descriptors).
+MAX_REPORT_ENTRIES = 2000
+#: Most field, case and typealias lines a report lists for one type, and records for one entry of another section.
+MAX_REPORT_FIELDS = 256
+#: Most ``associatedtype`` lines listed for one protocol.
+MAX_ASSOCIATED_LINES = 64
+#: Longest declaration header (``struct main.Point : Swift.Equatable {``).
+MAX_HEADER = 2048
 MAX_SHOWN = 256
 MAX_STATE_NAMES = 100_000
 #: Longest type name the stored summary keeps (longer names are left out, never cut).
@@ -31,6 +45,7 @@ MAX_FINGERPRINT = 128
 METADATA_FORMAT = "swift-recover"
 METADATA_VERSION = 1
 _MD_SPECIAL = "\\`*_[]<>|#"
+_ALL = "Save Type Dump... writes all of them"
 _BACKTICKS = re.compile("`+")
 #: Control characters and their escaped form (``str.translate`` does the work in C).
 _CONTROLS: Mapping[int, str] = MappingProxyType({code: f"\\x{code:02x}" for code in (*range(0x20), 0x7F)})
@@ -107,17 +122,34 @@ def _keyword(item: SwiftType) -> str:
     return {CLASS: "class", STRUCT: "struct", ENUM: "enum"}.get(item.descriptor.kind, item.kind)
 
 
-def _header(item: SwiftType, display: Optional[Mapping[str, str]]) -> str:
-    inherits: List[str] = []
+def _inherits(item: SwiftType, display: Optional[Mapping[str, str]]) -> Iterator[str]:
+    """The superclass and the protocols of ``item``, each protocol once."""
     if item.superclass.name is not None:
-        inherits.append(item.superclass.show(display))
-    inherits += [info.protocol_name for info in item.conformances]
+        yield item.superclass.show(display)
+    seen: Set[str] = set()
+    for info in item.conformances:
+        if info.protocol_name not in seen:
+            seen.add(info.protocol_name)
+            yield info.protocol_name
+
+
+def _header(item: SwiftType, display: Optional[Mapping[str, str]]) -> str:
+    """``struct main.Point : Swift.Equatable {``, built only as far as :data:`MAX_HEADER` characters keep it (the
+    work follows the text shown, not the number of conformances)."""
     text = f"{_keyword(item)} {item.full_name}"
     if item.descriptor.is_generic:
         text += "<...>"
-    if inherits:
-        text += " : " + ", ".join(inherits)
-    return plain(text + " {", 2048)
+    pieces = [text]
+    length = len(text)
+    separator = " : "
+    for name in _inherits(item, display):
+        if length > MAX_HEADER:
+            break
+        piece = name[:MAX_HEADER + 1]
+        pieces += [separator, piece]
+        length += len(separator) + len(piece)
+        separator = ", "
+    return plain("".join(pieces) + " {", MAX_HEADER)
 
 
 def _facts(item: SwiftType) -> str:
@@ -131,7 +163,7 @@ def _facts(item: SwiftType) -> str:
 
 def declaration_lines(item: SwiftType, display: Optional[Mapping[str, str]] = None,
                       reason: Optional[str] = None, shown: Optional[Dict[int, Tuple[int, str]]] = None,
-                      limit: Optional[int] = None) -> List[str]:
+                      limit: Optional[int] = None, fields: Optional[int] = None) -> List[str]:
     """Swift-like declaration of ``item``: fields with types and offsets, cases, associated types.
 
     ``shown`` (field descriptor address -> the address and name of the type
@@ -139,7 +171,9 @@ def declaration_lines(item: SwiftType, display: Optional[Mapping[str, str]] = No
     that points at one of them says so in one line instead of listing its
     records again (every type of a compiled program has its own).  With
     ``limit``, at most that many lines are made (:func:`_declaration_size`
-    says how many there are in all).
+    says how many there are in all).  With ``fields`` (a report), at most
+    that many field or case lines and typealias lines are listed, each list
+    followed by a line that counts the rest.
     """
     lines = [plain(f"// {item.full_name}: {_facts(item)}", 2048)]
     if reason:
@@ -147,29 +181,32 @@ def declaration_lines(item: SwiftType, display: Optional[Mapping[str, str]] = No
     lines.append(_header(item, display))
     layout = item.layout
     offsets = layout.offsets if isinstance(layout, Layout) else ()
-    fields = item.field_descriptor
-    if shown is not None and fields is not None and fields.records:
-        owner, owner_name = shown.setdefault(fields.address, (item.address, item.full_name))
+    descriptor = item.field_descriptor
+    if shown is not None and descriptor is not None and descriptor.records:
+        owner, owner_name = shown.setdefault(descriptor.address, (item.address, item.full_name))
         if owner != item.address:
             lines.append(plain(f"    // {len(item.fields)} fields or cases: the field descriptor of {owner_name}",
                                2048))
-            lines += _assoc_member_lines(item, display) + ["}"]
+            lines += _assoc_member_lines(item, display, None, fields) + ["}"]
             return lines
-    room = len(item.fields) if limit is None else max(0, limit - len(lines))
+    listed = item.fields if fields is None else item.fields[:fields]
+    room = len(listed) if limit is None else max(0, limit - len(lines))
     if item.descriptor.kind == ENUM:
-        for info in item.fields[:room]:
+        for info in listed[:room]:
             case = "indirect case" if info.record.indirect else "case"
             payload = f"({info.type.show(display)})" if info.type.name is not None else ""
             lines.append(plain(f"    {case} {info.name or '_'}{payload}", 2048))
     else:
-        for index, info in enumerate(item.fields[:room]):
+        for index, info in enumerate(listed[:room]):
             storage, text = _storage(info.type.show(display) or "?")
             binding = "var" if info.record.var else "let"
             line = f"    {storage}{binding} {info.name or '_'}: {text}"
             if index < len(offsets):
                 line += f"  // offset {offsets[index]}"
             lines.append(plain(line, 2048))
-    lines += _assoc_member_lines(item, display)
+    if len(listed) < len(item.fields):
+        lines.append(f"    // ... {len(item.fields) - len(listed)} more fields or cases ({_ALL})")
+    lines += _assoc_member_lines(item, display, None if limit is None else max(0, limit - len(lines)), fields)
     lines.append("}")
     return lines if limit is None else lines[:limit]
 
@@ -179,17 +216,39 @@ def _declaration_size(item: SwiftType, reason: Optional[str]) -> int:
     return 3 + (1 if reason else 0) + len(item.fields) + sum(len(assoc.records) for assoc in item.assoc)
 
 
-def _assoc_member_lines(item: SwiftType, display: Optional[Mapping[str, str]]) -> List[str]:
-    return [plain(f"    typealias {name} = {text.show(display)}  // {assoc.protocol.show(display)}", 2048)
-            for assoc in item.assoc for name, text in assoc.records]
+def _assoc_member_lines(item: SwiftType, display: Optional[Mapping[str, str]], room: Optional[int] = None,
+                        cap: Optional[int] = None) -> List[str]:
+    """The typealias lines of ``item``: at most ``room`` (a comment) or ``cap`` and a line that counts the rest (a
+    report); only the lines kept are made."""
+    most = cap if room is None else (room if cap is None else min(room, cap))
+    lines: List[str] = []
+    for assoc in item.assoc:
+        for name, text in assoc.records:
+            if most is not None and len(lines) >= most:
+                break
+            lines.append(plain(f"    typealias {name} = {text.show(display)}  // {assoc.protocol.show(display)}",
+                               2048))
+        if most is not None and len(lines) >= most:
+            break
+    if cap is not None:
+        total = sum(len(assoc.records) for assoc in item.assoc)
+        if total > cap:
+            lines.append(f"    // ... {total - cap} more typealiases ({_ALL})")
+    return lines
 
 
 def protocol_lines(protocol: SwiftProtocol) -> List[str]:
+    """The declaration of a protocol, with at most :data:`MAX_ASSOCIATED_LINES` associated types (and a line that
+    counts the rest, those the analysis did not keep included)."""
     descriptor = protocol.descriptor
     lines = [plain(f"// {protocol.full_name}: protocol, descriptor {protocol.address:#x}, "
                    f"{descriptor.num_requirements} requirements", 2048),
              plain(f"protocol {protocol.full_name} {{", 2048)]
-    lines += [plain(f"    associatedtype {name}", 2048) for name in descriptor.associated_type_names]
+    names = descriptor.associated_type_names
+    lines += [plain(f"    associatedtype {name}", 2048) for name in names[:MAX_ASSOCIATED_LINES]]
+    more = max(0, len(names) - MAX_ASSOCIATED_LINES) + descriptor.more_associated_types
+    if more:
+        lines.append(f"    // ... {more} more associated types")
     lines.append("}")
     return lines
 
@@ -207,20 +266,26 @@ def _conformance_line(info: ConformanceInfo) -> str:
                  f"{conformance.address:#x}", 2048)
 
 
-def _assoc_lines(info: AssocInfo, display: Optional[Mapping[str, str]]) -> List[str]:
+def _assoc_lines(info: AssocInfo, display: Optional[Mapping[str, str]], cap: Optional[int] = None) -> List[str]:
     lines = [plain(f"extension {info.conforming.show(display)} : {info.protocol.show(display)} {{", 2048)]
-    lines += [plain(f"    typealias {name} = {text.show(display)}", 2048) for name, text in info.records]
+    records = info.records if cap is None else info.records[:cap]
+    lines += [plain(f"    typealias {name} = {text.show(display)}", 2048) for name, text in records]
+    if len(records) < len(info.records):
+        lines.append(f"    // ... {len(info.records) - len(records)} more typealiases ({_ALL})")
     return lines + ["}"]
 
 
-def _orphan_lines(other: OtherFields, display: Optional[Mapping[str, str]]) -> List[str]:
+def _orphan_lines(other: OtherFields, display: Optional[Mapping[str, str]], cap: Optional[int] = None) -> List[str]:
     descriptor = other.descriptor
     name = other.name.show(display) or "<unnamed>"
     lines = [plain(f"// {descriptor.kind_name} {name}: field descriptor {descriptor.address:#x}, "
                    f"{len(descriptor.records)} records", 2048)]
-    for info in other.fields:
+    fields = other.fields if cap is None else other.fields[:cap]
+    for info in fields:
         field_type = f": {info.type.show(display)}" if info.type.name is not None else ""
         lines.append(plain(f"//     {info.name or '_'}{field_type}", 2048))
+    if len(fields) < len(other.fields):
+        lines.append(f"//     ... {len(other.fields) - len(fields)} more records ({_ALL})")
     return lines
 
 
@@ -281,52 +346,100 @@ def _fence(lines: Sequence[str], tick: Tick = None) -> str:
     return "`" * max(3, longest + 1)
 
 
+class _Budget:
+    """The lines and characters one report may still hold (:data:`MAX_REPORT_LINES`, :data:`MAX_REPORT_CHARS`),
+    shared by its declarations and its other sections."""
+
+    __slots__ = ("lines", "chars")
+
+    def __init__(self) -> None:
+        self.lines = MAX_REPORT_LINES
+        self.chars = MAX_REPORT_CHARS
+
+    def take(self, block: Sequence[str]) -> bool:
+        """Count ``block`` against the budget; ``False`` (nothing counted) when it does not fit."""
+        size = sum(len(line) + 1 for line in block)
+        if len(block) > self.lines or size > self.chars:
+            self.lines = 0
+            return False
+        self.lines -= len(block)
+        self.chars -= size
+        return True
+
+
 def _type_section(analysis: SwiftAnalysis, plan: TypePlan, display: Optional[Mapping[str, str]],
-                  limit: Optional[int], tick: Tick = None) -> Tuple[List[str], int]:
+                  limit: Optional[int], tick: Tick = None, budget: Optional[_Budget] = None) -> Tuple[List[str], int]:
+    """The declarations of the first ``limit`` types (all without one) and how many are left out.
+
+    With a ``budget`` (a report), each type lists at most
+    :data:`MAX_REPORT_FIELDS` fields and typealiases, and the section stops
+    at the first type that does not fit.
+    """
     lines: List[str] = []
     listed: Dict[int, Tuple[int, str]] = {}
     shown = analysis.types if limit is None else analysis.types[:limit]
+    count = 0
     for item in shown:
         if tick is not None:
             tick()
-        lines += declaration_lines(item, display, plan.reason(item.address), listed)
-        lines.append("")
-    return lines, len(analysis.types) - len(shown)
+        block = declaration_lines(item, display, plan.reason(item.address), listed,
+                                  fields=None if budget is None else MAX_REPORT_FIELDS)
+        block.append("")
+        if budget is not None and not budget.take(block):
+            break
+        lines += block
+        count += 1
+    return lines, len(analysis.types) - count
+
+
+def _entries(items: Sequence[Any], make: Callable[[Any], List[str]], what: str, tick: Tick,
+             budget: Optional[_Budget]) -> List[str]:
+    """The lines of ``items``; with a ``budget`` (a report) at most :data:`MAX_REPORT_ENTRIES` of them, as many as
+    fit, and a line that counts the rest."""
+    lines: List[str] = []
+    listed = 0
+    for index, entry in enumerate(items):
+        if tick is not None and not index & 255:
+            tick()
+        if budget is not None and index >= MAX_REPORT_ENTRIES:
+            break
+        block = make(entry)
+        if budget is not None and not budget.take(block):
+            break
+        lines += block
+        listed += 1
+    if listed < len(items):
+        lines.append(f"// ... {len(items) - listed} more {what} ({_ALL})")
+    return lines
 
 
 def _other_sections(analysis: SwiftAnalysis, display: Optional[Mapping[str, str]],
-                    tick: Tick = None) -> List[Tuple[str, List[str]]]:
-    def poll(index: int) -> None:
-        if tick is not None and not index & 255:
-            tick()
+                    tick: Tick = None, budget: Optional[_Budget] = None) -> List[Tuple[str, List[str]]]:
+    """Protocols, conformances and associated types of other types, and other field descriptors.
 
+    With a ``budget`` (a report) each section lists at most
+    :data:`MAX_REPORT_ENTRIES` entries and each entry at most
+    :data:`MAX_REPORT_FIELDS` records, within the budget; without one
+    (the type dump) everything is listed.
+    """
+    cap = None if budget is None else MAX_REPORT_FIELDS
     sections: List[Tuple[str, List[str]]] = []
     if analysis.protocols:
-        lines: List[str] = []
-        for index, protocol in enumerate(analysis.protocols):
-            poll(index)
-            lines += protocol_lines(protocol) + [""]
-        sections.append(("Protocols", lines))
+        sections.append(("Protocols", _entries(analysis.protocols, lambda protocol: protocol_lines(protocol) + [""],
+                                               "protocols", tick, budget)))
     others = [info for info in analysis.conformances if info.type_descriptor is None]
     if others:
-        lines = []
-        for index, info in enumerate(others):
-            poll(index)
-            lines.append(_conformance_line(info))
-        sections.append(("Conformances of other types", lines))
+        sections.append(("Conformances of other types", _entries(others, lambda info: [_conformance_line(info)],
+                                                                 "conformances", tick, budget)))
     loose = [info for info in analysis.assoc_types if info.type_descriptor is None]
     if loose:
-        lines = []
-        for index, info in enumerate(loose):
-            poll(index)
-            lines += _assoc_lines(info, display)
-        sections.append(("Associated types of other types", lines))
+        sections.append(("Associated types of other types",
+                         _entries(loose, lambda info: _assoc_lines(info, display, cap),
+                                  "associated type descriptors", tick, budget)))
     if analysis.orphan_field_descriptors:
-        lines = []
-        for index, other in enumerate(analysis.orphan_field_descriptors):
-            poll(index)
-            lines += _orphan_lines(other, display)
-        sections.append(("Other field descriptors", lines))
+        sections.append(("Other field descriptors",
+                         _entries(analysis.orphan_field_descriptors, lambda other: _orphan_lines(other, display, cap),
+                                  "field descriptors", tick, budget)))
     return sections
 
 
@@ -355,7 +468,10 @@ def markdown_report(analysis: SwiftAnalysis, title: str, name: str, applied: Seq
                     tick: Tick = None) -> str:
     """The report: summary counts, changes to the view, the first types' declarations and the rest.
 
-    ``tick`` (a cancellation poll) is called for every type.
+    The declarations and the other sections share one budget of
+    :data:`MAX_REPORT_LINES` lines and :data:`MAX_REPORT_CHARS` characters,
+    and are capped per type and per section (Save Type Dump... writes
+    everything).  ``tick`` (a cancellation poll) is called for every type.
     """
     lines = [f"# {md_escape(title)}", "", md_escape(_summary(analysis, name)), ""]
     if analysis.empty:
@@ -368,13 +484,14 @@ def markdown_report(analysis: SwiftAnalysis, title: str, name: str, applied: Seq
         lines += ["## Changes to the view", "", "| Change | Count |", "|---|---|"]
         lines += [f"| {md_escape(label)} | {md_escape(value)} |" for label, value in applied]
         lines.append("")
-    body, more = _type_section(analysis, plan, display, MAX_REPORT_TYPES, tick)
+    budget = _Budget()
+    body, more = _type_section(analysis, plan, display, MAX_REPORT_TYPES, tick, budget)
     if body:
         fence = _fence(body, tick)
         lines += ["## Types", "", f"{fence}swift"] + body + [fence, ""]
-        if more:
-            lines += [f"{more} more types are not shown here; Save Type Dump... writes all of them.", ""]
-    for section_title, section in _other_sections(analysis, display, tick):
+    if more:
+        lines += [f"{more} more types are not shown here; Save Type Dump... writes all of them.", ""]
+    for section_title, section in _other_sections(analysis, display, tick, budget):
         fence = _fence(section, tick)
         lines += [f"## {section_title}", "", f"{fence}swift"] + section + [fence, ""]
     return "\n".join(lines + _warnings_md(analysis))
@@ -393,7 +510,7 @@ def _warnings_md(analysis: SwiftAnalysis) -> List[str]:
 def plaintext_report(analysis: SwiftAnalysis, title: str, name: str, applied: Sequence[Tuple[str, str]] = (),
                      display: Optional[Mapping[str, str]] = None, plan: Optional[TypePlan] = None,
                      tick: Tick = None) -> str:
-    """The report as plain text (for consoles without Markdown)."""
+    """The report as plain text (for consoles without Markdown), capped as :func:`markdown_report` is."""
     lines = [plain(title), "", plain(_summary(analysis, name), 4096), ""]
     if not analysis.empty:
         plan = _plan(analysis, display, plan, tick)
@@ -401,11 +518,12 @@ def plaintext_report(analysis: SwiftAnalysis, title: str, name: str, applied: Se
         if applied:
             lines += ["Changes to the view:"] + [f"  {plain(label)}: {plain(value)}" for label, value in applied]
             lines.append("")
-        body, more = _type_section(analysis, plan, display, MAX_REPORT_TYPES, tick)
+        budget = _Budget()
+        body, more = _type_section(analysis, plan, display, MAX_REPORT_TYPES, tick, budget)
         lines += body
         if more:
             lines += [f"{more} more types are not shown here; Save Type Dump... writes all of them.", ""]
-        for section_title, section in _other_sections(analysis, display, tick):
+        for section_title, section in _other_sections(analysis, display, tick, budget):
             lines += [f"{section_title}:"] + section + [""]
     if analysis.warning_count:
         lines += ["Warnings:"] + [f"  {plain(text, 512)}" for text in analysis.warnings]

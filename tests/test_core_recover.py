@@ -8,9 +8,10 @@ from swift_recover.core.image import MemoryImage, Region
 from swift_recover.core.metadata import Layout
 from swift_recover.core.recover import (MAX_WARNINGS, REASON_FOREIGN, REASON_NO_SCAN, REASON_RESILIENT, RecoverOptions,
                                         SwiftAnalysis, TypeText, analyze, pure_names)
+from swift_recover.core.report import type_dump
 from swift_recover.core.sections import SwiftSections, locate
 
-from swiftfixtures import SwiftImageBuilder, ref, zoo
+from swiftfixtures import SwiftImageBuilder, got_ref, ref, zoo
 
 VARIANTS = [
     dict(ptrsize=8, big_endian=False, fmt="mach-o"), dict(ptrsize=8, big_endian=False, fmt="elf"),
@@ -151,7 +152,7 @@ def test_conformances_to_unusual_targets():
     analysis = analyze(image, locate(fx.sections, fx.symbols))
     found = [(c.type_name, c.protocol_name) for c in analysis.conformances]
     assert found[1][0].startswith("<invalid type descriptor") and found[2][0] == "Local"
-    assert found[3][0] == "OBJC_CLASS_$_Named" and found[4][0] == "m.T"
+    assert found[3][0] == "Named" and found[4][0] == "m.T"  # a local class is named as an imported one is
     assert local_class is not None
     unnamed = analyze(MemoryImage(fx.image.regions, ptrsize=8), locate(fx.sections, fx.symbols))
     assert unnamed.conformances[3].type_name.startswith("<ObjC class 0x")
@@ -303,3 +304,61 @@ def test_each_name_is_rendered_once():
             if info.type.name is not None:
                 texts.setdefault(info.type.name.address, info.type)
                 assert texts[info.type.name.address] is info.type
+
+
+def test_a_local_objc_class_is_named_like_an_imported_one():
+    """An indirect Objective-C class implemented in this image keeps its class name, not the linker symbol."""
+    b = SwiftImageBuilder()
+    main = b.module("main")
+    protocol = b.protocol("main.P", main)
+    b.add("data", "objc:local", bytes(16), 8)
+    b.conformance(protocol, 3, "objc:local")
+    b.conformance(protocol, 3, b.extern("_OBJC_CLASS_$_NSArray"))
+    fx = b.build()
+    names = dict(fx.names)
+    names[fx.addr("objc:local")] = "_OBJC_CLASS_$_MyObjCView"
+    image = MemoryImage(fx.image.regions, ptrsize=8, names=names)
+    analysis = analyze(image, locate(fx.sections, fx.symbols))
+    assert [(c.type_name, c.protocol_name) for c in analysis.conformances] == [("MyObjCView", "main.P"),
+                                                                               ("NSArray", "main.P")]
+    assert "extension MyObjCView : main.P {}" in type_dump(analysis)
+
+
+def test_protocols_named_as_the_compiler_names_them():
+    """``$ss5ErrorMp`` (no ``P`` after the name) and ``s5Error_p`` in field types, with and without a symbolic
+    reference beside them."""
+    b = SwiftImageBuilder()
+    main = b.module("main")
+    foo = b.struct("main.Foo", main, [])
+    error = got_ref(b.got(b.extern("$ss5ErrorMp")))
+    item = b.struct("main.E", main, [("error", [error, b"_pSg"], 2),
+                                     ("result", [b"s6ResultOy", ref(foo), b"s5Error_pG"], 2),
+                                     ("coding", [b"So8NSCoding_p"], 2)])
+    b.conformance(b.extern("$ss5ErrorMp"), 0, item, protocol_via_got=True)
+    fx = b.build()
+    analysis = run(fx)
+    e = analysis.type_at(fx.addr(item))
+    assert [f.type.text for f in e.fields] == ["(any Swift.Error)?", "Swift.Result<main.Foo, any Swift.Error>",
+                                              "any NSCoding"]
+    assert [(c.type_name, c.protocol_name) for c in e.conformances] == [("main.E", "Swift.Error")]
+    assert "struct main.E : Swift.Error {" in type_dump(analysis) and pure_names(analysis) == []
+
+
+def test_accessor_references_without_the_code_in_the_image():
+    """The image a view gives leaves the code sections out; the descriptor-to-accessor references are still made."""
+    fx = zoo()
+    image = MemoryImage([r for r in fx.image.regions if r.name != "code"], ptrsize=8, names=fx.names)
+    analysis = analyze(image, locate(fx.sections, fx.symbols), objc_interop=True)
+    point = analysis.type_at(fx.addr("desc:main.Point")).descriptor
+    assert not image.mapped(point.access_function)
+    assert (point.address + 12, point.access_function) in analysis.references
+    accessors = {t.descriptor.access_function for t in analysis.types}
+    assert all(target in accessors or image.mapped(target) for _source, target in analysis.references)
+
+
+def test_pure_names_poll_for_every_type():
+    fx = zoo()
+    analysis = run(fx)
+    ticks = []
+    assert pure_names(analysis, tick=lambda: ticks.append(1)) == ["x"]
+    assert len(ticks) >= len(analysis.types) + len(analysis.assoc_types)

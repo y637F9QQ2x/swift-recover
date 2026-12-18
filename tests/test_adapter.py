@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import binaryninja as bn
 import pytest
 
@@ -8,7 +10,7 @@ from swift_recover.core.errors import AnalysisCancelled
 from swift_recover.core.recover import analyze
 from swift_recover.core.report import COMMENT_PREFIX, symbol_name
 from swift_recover.core.sections import locate
-from swift_recover.core.structs import EnumPlan, MemberPlan, StructPlan, plan_types
+from swift_recover.core.structs import EnumPlan, MemberPlan, StructPlan, TypePlan, plan_types
 
 from bnviews import view_from_fixture
 from swiftfixtures import SwiftImageBuilder, zoo
@@ -602,3 +604,105 @@ def test_record_source_parses_for_both_pointer_sizes():
 
 def test_symbol_names_match_the_report_phrasing():
     assert symbol_name("descriptor", "main.Point") == "nominal type descriptor for main.Point"
+
+
+def test_building_types_of_many_members_polls_for_cancellation(monkeypatch):
+    """Two structures of 4096 members: Cancel is asked while their members are built (before, it was asked once
+    per 1024 edits, so never for fewer than 1024 types however many members they had)."""
+    def tick_factory(should_cancel, message="", interval=0.0):
+        def tick():
+            if should_cancel():
+                raise AnalysisCancelled(message)
+        return tick
+
+    monkeypatch.setattr(adapter, "cancel_poll", tick_factory)
+    members = tuple(MemberPlan(8 * index, f"m{index}", "Swift.Int", ("int", 8, True)) for index in range(4096))
+    plan = TypePlan(tuple(StructPlan(f"m.S{index}", 0x1000 + index, "struct", 8 * 4096, members)
+                          for index in range(2)), (), {})
+    view = view_from_fixture(zoo())
+    _image, analysis = analysis_of(view)
+    asked = []
+    options = adapter.ApplyOptions(names=False, records=False, comments=False, references=False)
+    summary = adapter.apply_analysis(view, analysis, options, plan=plan,
+                                     cancelled=lambda: asked.append(1) or len(asked) > 2)
+    # Asked for the first type, at its first member and at its 257th member, which cancels.
+    assert summary.cancelled and not summary.reverted and len(asked) == 3
+    assert view.user_types == {} and view.mutations == []
+
+
+def test_type_checks_and_fingerprints_poll_every_256_members():
+    ticks = []
+    members = tuple(MemberPlan(8 * index, f"m{index}", "Swift.Int", ("int", 8, True)) for index in range(1024))
+    built = adapter._structure(StructPlan("m.S", 0x1000, "struct", 8 * 1024, members), 8, lambda: ticks.append(1))
+    assert len(ticks) == 2 * 1024 // 256  # building, then checking the members
+    ticks.clear()
+    assert adapter.fingerprint(built, lambda: ticks.append(1)) == adapter.fingerprint(built)
+    assert len(ticks) == 1024 // 256
+    ticks.clear()
+    adapter._enumeration(EnumPlan("m.E", 0x1000, 2, tuple((f"c{index}", index) for index in range(600))),
+                         lambda: ticks.append(1))
+    assert len(ticks) == 2 * 3
+
+
+def _legacy_fingerprint(type_obj, spell):
+    """The fingerprint version 1.0.0 stored, with the type class spelled as ``str()`` gave it on one Python."""
+    parts = [spell(type_obj.type_class), str(int(type_obj.width))]
+    parts += [adapter._member_key(member) for member in type_obj.members]
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+SPELLINGS = {"python 3.10": lambda tc: f"TypeClass.{tc.name}", "python 3.11 and later": lambda tc: str(int(tc))}
+
+
+def test_fingerprints_do_not_depend_on_the_python_version(monkeypatch):
+    built = bn.Type("struct", 16, "struct", [(0, "x", "int64_t"), (8, "y", "int64_t")])
+    stable = adapter.fingerprint(built)
+    assert stable == _legacy_fingerprint(built, lambda tc: tc.name)
+    assert all(stable != _legacy_fingerprint(built, spell) for spell in SPELLINGS.values())
+    monkeypatch.setattr(bn.TypeClass, "__str__", lambda self: "changed")
+    assert adapter.fingerprint(built) == stable
+    monkeypatch.setattr(bn.TypeClass, "__str__", lambda self: f"TypeClass.{self.name}")
+    assert adapter.fingerprint(built) == stable
+    assert adapter.fingerprint(None) is None
+
+
+@pytest.mark.parametrize("python", sorted(SPELLINGS))
+def test_types_stored_by_version_1_0_0_stay_ours(python):
+    """A .bndb saved by 1.0.0 (on either Python) still owns its types: they are replaced, and the stable
+    fingerprint is stored from then on."""
+    fx, view, _analysis, first = applied()
+    state = adapter.load_state(view)
+    legacy = {name: _legacy_fingerprint(view.get_type_by_name(name), SPELLINGS[python])
+              for name in state["types_created"]}
+    view.store_metadata(adapter.METADATA_KEY, dict(state, type_fingerprints=legacy))
+    _fx, view, _analysis, second = applied(fx, view=view)
+    assert second.types_kept == 0 and (second.structures, second.enumerations) == (first.structures,
+                                                                                    first.enumerations)
+    stored = adapter.load_state(view)
+    assert stored["types_created"] == state["types_created"]
+    point = view.get_type_by_name("main.Point")
+    assert stored["type_fingerprints"]["main.Point"] == adapter.fingerprint(point) != legacy["main.Point"]
+
+
+def test_accessor_references_reach_the_view():
+    """The image read from a view leaves the code sections out; the descriptor-to-accessor references are still
+    added (the view has those addresses)."""
+    fx = zoo()
+    view = view_from_fixture(fx)
+    image, analysis = analysis_of(view)
+    point = analysis.type_at(fx.addr("desc:main.Point")).descriptor
+    pair = (point.address + 12, point.access_function)
+    assert not image.mapped(point.access_function) and pair in analysis.references
+    summary = adapter.apply_analysis(view, analysis)
+    assert pair in view.data_refs and summary.references == len(analysis.references)
+
+
+def test_references_to_addresses_the_view_does_not_have_are_dropped():
+    fx = zoo()
+    view = view_from_fixture(fx)
+    _image, analysis = analysis_of(view)
+    outside = view.start - 0x1000
+    analysis.references.append((fx.addr("desc:main.Point") + 12, outside))
+    summary = adapter.apply_analysis(view, analysis)
+    assert summary.references == len(analysis.references) - 1 and summary.errors == 0
+    assert all(target != outside for _source, target in view.data_refs)
