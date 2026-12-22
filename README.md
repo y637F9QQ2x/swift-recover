@@ -25,7 +25,9 @@ messages come from the `Swift Metadata Recover` logger.
   section headers falls back to the `__start_swift5_*`/`__stop_swift5_*`
   symbols. `__swift5_reflstr` and `__swift5_typeref` are reached through
   relative pointers. Sections of Swift before 5 (`__swift3_*`, `__swift4_*`)
-  are reported as an unsupported format.
+  are reported as an unsupported format, and so are the PE/COFF sections
+  `.sw5*` (the commands say so instead of reporting that no metadata was
+  found).
 - **Records.** Context descriptors (module, extension, anonymous, protocol,
   opaque type, struct, class, enum) with their parent chains, field
   descriptors (field names, `var`/`let`, enum cases with payload types and the
@@ -100,7 +102,8 @@ messages come from the `Swift Metadata Recover` logger.
   types of other types, other field descriptors with up to 256 records),
   and at most 200,000 lines and 32 MiB of declarations in all; a line says
   how many more there are. Save Type Dump... writes all of them as plain
-  text. Both list up to 64 associated types of a protocol.
+  text, and Save Type Dump (JSON)... writes them as JSON. The report and
+  the plain-text dump list up to 64 associated types of a protocol.
 - **Crafted input cannot crash or stall the analysis.** Every read is bounds
   checked; counts, record sizes, name lengths (padding included), parent
   chains (64 levels, with cycle detection) and the mangled-name renderer
@@ -136,6 +139,7 @@ It needs Binary Ninja build 10601 or later with Python 3 and no other packages.
 | Plugins > Swift Metadata Recover > Recover Swift Types | Reads the metadata, applies names, record types, data references, comments and Binary Ninja types as the settings say, and shows the report. |
 | Plugins > Swift Metadata Recover > Show Report (No Changes) | Shows the report without changing the view. |
 | Plugins > Swift Metadata Recover > Save Type Dump... | Asks for a file and writes the declarations of every type there as plain text. |
+| Plugins > Swift Metadata Recover > Save Type Dump (JSON)... | Asks for a file and writes every type (fields with types and offsets, cases, conformances, typealiases, layout, and the reason when no Binary Ninja type is made), protocol, conformance, associated type descriptor, other field descriptor and the warnings there as JSON. |
 
 Notes:
 
@@ -159,6 +163,19 @@ Notes:
 | `swift_recover.addReferences` | Add data references | true | Add a data reference for every relative pointer that was followed. |
 | `swift_recover.useDemangler` | Use the Swift demangler | true | Show names this plugin does not render through Binary Ninja's Swift demangler. |
 | `swift_recover.showReport` | Show report | true | Show the report after Recover Swift Types (Show Report always shows it). |
+
+### JSON type dump
+
+Save Type Dump (JSON)... writes one object with `format`
+(`swift-recover-types`), `version` (`1`), `object_format`, `pointer_size`,
+`counts`, `types`, `protocols`, `conformances`, `associated_types`,
+`other_field_descriptors`, `warnings` (at most 200 are kept) and `warning_count`
+(all of them).
+Addresses are hex strings, and the text is ASCII (other characters are
+escaped). Like the plain-text dump it is not capped; a field descriptor that
+several types point at lists its records once, and the other types name that
+type in `fields_listed_with`. `swift_recover.core.report.type_dump_data`
+returns the same data without Binary Ninja.
 
 ### Scripting
 

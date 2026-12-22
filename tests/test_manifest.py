@@ -147,7 +147,7 @@ def test_repository_files_exist():
 def test_readme_documents_commands_settings_and_test_variables(readme):
     from swift_recover import plugin
 
-    assert len(plugin.COMMANDS) == 3
+    assert len(plugin.COMMANDS) == 4
     for _method, name, *_rest in plugin.COMMANDS:
         assert f"Plugins > {plugin.MENU} > {name}" in readme, name
     assert len(plugin.SETTINGS) == 7

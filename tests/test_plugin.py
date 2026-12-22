@@ -286,8 +286,9 @@ def test_plan_and_reports_poll_for_cancellation(monkeypatch):
 
 def test_commands_and_wrappers():
     assert [name for _m, name, *_rest in plugin.COMMANDS] == ["Recover Swift Types", "Show Report (No Changes)",
-                                                             "Save Type Dump..."]
-    for command in (plugin.recover_types, plugin.show_report_command, plugin.save_type_dump):
+                                                             "Save Type Dump...", "Save Type Dump (JSON)..."]
+    for command in (plugin.recover_types, plugin.show_report_command, plugin.save_type_dump,
+                    plugin.save_type_dump_json):
         with pytest.raises(ValueError):
             command(None)
     bn.STATE["ui"] = True
@@ -301,7 +302,7 @@ def test_register_survives_a_settings_failure(monkeypatch):
     monkeypatch.setattr(plugin, "_REGISTERED", False)
     monkeypatch.setattr(plugin, "_register_settings", lambda: 1 / 0)
     plugin.register()
-    assert len(bn.PluginCommand.registered) == 3
+    assert len(bn.PluginCommand.registered) == 4
     assert any("the settings could not be registered" in t for _l, t, _g in bn.LOG)
 
 
@@ -403,3 +404,76 @@ def test_names_left_out_of_the_demangler_are_warned_about(monkeypatch):
     assert task.completed and any("type names need the demangler" in w for w in task.analysis.warnings)
     assert "type names need the demangler" in bn.REPORTS[-1][2]
     assert any(level == "warn" and "type names need the demangler" in t for level, t, _g in bn.LOG)
+
+
+def test_pe_coff_swift_sections_are_named_as_unsupported():
+    view = bn.BinaryView(b"\x00" * 64, start=0x1000, sections=[bn.Section(".text", 0x1000, 0x10),
+                                                               bn.Section(".sw5tymd", 0x1010, 8),
+                                                               bn.Section(".sw5flmd", 0x1018, 8)])
+    task = plugin.recover_types(view)
+    last = [t for _l, t, _g in bn.LOG][-1]
+    assert task.completed and view.mutations == []
+    assert "has Swift metadata in PE/COFF sections (" in last and "), which is not supported" in last
+    assert ".sw5tymd" in last and ".sw5flmd" in last and "nor __start_swift5_*" not in last
+    assert "PE/COFF sections (" in bn.REPORTS[-1][3] and "); that format is not supported" in bn.REPORTS[-1][3]
+
+
+def test_save_type_dump_json(tmp_path):
+    import json
+
+    fx = zoo()
+    view = view_from_fixture(fx)
+    target = tmp_path / "zoo.json"
+    bn.queue_response("get_save_filename_input", str(target))
+    task = plugin.save_type_dump_json(view)
+    assert isinstance(task, plugin.JsonDumpTask) and task.completed
+    assert bn.PROMPTS[-1] == ("get_save_filename_input", (
+        "Save the Swift type dump (JSON) to", "JSON files (*.json)", "zoo.swift-types.json"))
+    assert task.progress_history[0] == "Swift Metadata Recover: writing the JSON type dump"
+    assert "Swift Metadata Recover: Writing the JSON type dump" in task.progress_history
+    raw = target.read_bytes()
+    assert b"\r" not in raw and raw.isascii()
+    data = json.loads(raw.decode("ascii"))
+    assert data["format"] == "swift-recover-types" and len(data["types"]) == 12
+    assert any("Wrote the JSON type dump of 12 Swift types" in t for _l, t, _g in bn.LOG)
+    assert view.mutations == []
+    bn.queue_response("get_save_filename_input", None)
+    assert plugin.save_type_dump_json(view) is None
+    bn.queue_response("get_save_filename_input", str(tmp_path))
+    task = plugin.save_type_dump_json(view)
+    assert not task.completed and any(level == "error" and "Could not write" in t for level, t, _g in bn.LOG)
+
+
+def test_save_type_dump_json_without_swift(tmp_path):
+    view = bn.BinaryView(b"\x00" * 64, start=0x1000)
+    bn.queue_response("get_save_filename_input", str(tmp_path / "none.json"))
+    task = plugin.save_type_dump_json(view)
+    assert not task.completed and not (tmp_path / "none.json").exists()
+    assert any("No Swift 5 reflection metadata found" in t for _l, t, _g in bn.LOG)
+
+
+def test_save_type_dump_json_polls_for_cancellation(monkeypatch, tmp_path):
+    view = view_from_fixture(zoo())
+    assert plugin.show_report_command(view).completed  # the analysis is cached now
+    state = {"cancel": False}
+
+    def tick_factory(should_cancel, message="analysis cancelled", interval=0.0):
+        def tick():
+            if should_cancel():
+                raise AnalysisCancelled(message)
+        return tick
+
+    real = plugin.type_dump_json
+
+    def rendering(*args, **kwargs):
+        state["cancel"] = True
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(plugin, "cancel_poll", tick_factory)
+    monkeypatch.setattr(plugin, "type_dump_json", rendering)
+    monkeypatch.setattr(plugin.JsonDumpTask, "_cancelled", lambda self: state["cancel"])
+    target = tmp_path / "zoo.json"
+    bn.queue_response("get_save_filename_input", str(target))
+    task = plugin.save_type_dump_json(view)
+    assert not task.completed and not target.exists()
+    assert ("warn", "cancelled", "Swift Metadata Recover") in bn.LOG

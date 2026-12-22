@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
@@ -15,9 +16,9 @@ from .structs import TypePlan, plan_types
 __all__ = [
     "COMMENT_PREFIX", "MAX_ASSOCIATED_LINES", "MAX_COMMENT_LINES", "MAX_REPORT_CHARS", "MAX_REPORT_ENTRIES",
     "MAX_REPORT_FIELDS", "MAX_REPORT_LINES", "MAX_REPORT_TYPES", "MAX_STATE_NAME", "METADATA_FORMAT",
-    "METADATA_VERSION", "declaration_lines", "descriptor_comment", "markdown_report", "md_escape",
-    "metadata_summary", "plain", "plaintext_report", "protocol_lines", "read_state", "strip_comment", "symbol_name",
-    "type_dump",
+    "METADATA_VERSION", "TYPE_DUMP_FORMAT", "TYPE_DUMP_VERSION", "declaration_lines", "descriptor_comment",
+    "markdown_report", "md_escape", "metadata_summary", "plain", "plaintext_report", "protocol_lines", "read_state",
+    "strip_comment", "symbol_name", "type_dump", "type_dump_data", "type_dump_json",
 ]
 
 COMMENT_PREFIX = "[swift-recover]"
@@ -46,6 +47,9 @@ MAX_STATE_NAME = 4096
 MAX_FINGERPRINT = 128
 METADATA_FORMAT = "swift-recover"
 METADATA_VERSION = 1
+#: ``format`` and ``version`` of the JSON type dump (Save Type Dump (JSON)...).
+TYPE_DUMP_FORMAT = "swift-recover-types"
+TYPE_DUMP_VERSION = 1
 _MD_SPECIAL = "\\`*_[]<>|#"
 _ALL = "Save Type Dump... writes all of them"
 _BACKTICKS = re.compile("`+")
@@ -339,6 +343,9 @@ def _summary(analysis: SwiftAnalysis, name: str) -> str:
         if analysis.legacy:
             return (f"{name} has Swift reflection metadata of a Swift version before 5 "
                     f"({', '.join(analysis.legacy[:4])}); that format is not supported.")
+        if analysis.coff and analysis.sections.empty:
+            return (f"{name} has Swift metadata in PE/COFF sections ({', '.join(analysis.coff[:4])}); that format "
+                    "is not supported.")
         return f"No Swift 5 reflection metadata found in {name}."
     stats = analysis.stats
     fmt = {"mach-o": "Mach-O", "elf": "ELF"}.get(analysis.fmt or "", "unknown format")
@@ -471,6 +478,139 @@ def type_dump(analysis: SwiftAnalysis, display: Optional[Mapping[str, str]] = No
     for title, section in _other_sections(analysis, display, tick):
         lines += [f"// {title}", ""] + section + [""]
     return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _hex(address: Optional[int]) -> Optional[str]:
+    return None if address is None else f"{address:#x}"
+
+
+def _text(value: TypeText, display: Optional[Mapping[str, str]]) -> Optional[str]:
+    return value.show(display) if value.name is not None else None
+
+
+def _json_type(item: SwiftType, display: Optional[Mapping[str, str]], reason: Optional[str],
+               listed: Dict[int, Tuple[int, str]]) -> Dict[str, Any]:
+    layout = item.layout
+    offsets = layout.offsets if isinstance(layout, Layout) else ()
+    entry: Dict[str, Any] = {
+        "name": item.full_name,
+        "kind": item.kind,
+        "descriptor": _hex(item.address),
+        "generic": bool(item.descriptor.is_generic),
+        "superclass": _text(item.superclass, display),
+        "conformances": list(dict.fromkeys(info.protocol_name for info in item.conformances)),
+        "layout": None,
+        "binary_ninja_type": reason is None,
+        "reason": reason,
+        "field_descriptor": None,
+        "fields_listed_with": None,
+        "fields": [],
+        "cases": [],
+        "typealiases": [{"protocol": assoc.protocol.show(display), "name": name, "type": text.show(display)}
+                        for assoc in item.assoc for name, text in assoc.records],
+    }
+    if isinstance(layout, Layout):
+        entry["layout"] = {"metadata": _hex(layout.metadata), "size": layout.size, "align": layout.align,
+                           "layout": layout.layout, "offsets": list(layout.offsets)}
+    descriptor = item.field_descriptor
+    if descriptor is not None:
+        entry["field_descriptor"] = _hex(descriptor.address)
+        if descriptor.records:
+            owner, owner_name = listed.setdefault(descriptor.address, (item.address, item.full_name))
+            if owner != item.address:
+                entry["fields_listed_with"] = owner_name
+                return entry
+    if item.descriptor.kind == ENUM:
+        entry["cases"] = [{"name": info.name, "payload": _text(info.type, display),
+                           "indirect": bool(info.record.indirect)} for info in item.fields]
+    else:
+        fields = []
+        for index, info in enumerate(item.fields):
+            text = info.type.show(display) if info.type.name is not None else None
+            storage = ""
+            if text is not None:
+                storage, text = _storage(text)
+            fields.append({"name": info.name, "type": text, "storage": storage.strip() or None,
+                           "var": bool(info.record.var), "offset": offsets[index] if index < len(offsets) else None})
+        entry["fields"] = fields
+    return entry
+
+
+def _json_conformance(info: ConformanceInfo) -> Dict[str, Any]:
+    conformance = info.conformance
+    return {"type": info.type_name, "protocol": info.protocol_name, "descriptor": _hex(conformance.address),
+            "type_reference_kind": TYPE_REFERENCE_KINDS[conformance.type_kind],
+            "retroactive": bool(conformance.retroactive), "conditional_requirements": conformance.conditional,
+            "generic_witness_table": bool(conformance.generic_witness_table),
+            "witness_table": _hex(conformance.witness_table), "type_descriptor": _hex(info.type_descriptor),
+            "protocol_descriptor": _hex(info.protocol_descriptor)}
+
+
+def _json_assoc(info: AssocInfo, display: Optional[Mapping[str, str]]) -> Dict[str, Any]:
+    return {"conforming": info.conforming.show(display), "protocol": info.protocol.show(display),
+            "descriptor": _hex(info.descriptor.address), "type_descriptor": _hex(info.type_descriptor),
+            "records": [{"name": name, "type": text.show(display)} for name, text in info.records]}
+
+
+def _json_other(other: OtherFields, display: Optional[Mapping[str, str]]) -> Dict[str, Any]:
+    descriptor = other.descriptor
+    return {"name": _text(other.name, display), "kind": descriptor.kind_name, "descriptor": _hex(descriptor.address),
+            "fields": [{"name": info.name, "type": _text(info.type, display)} for info in other.fields]}
+
+
+def _json_list(items: Sequence[Any], make: Callable[[Any], Dict[str, Any]], tick: Tick) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for index, entry in enumerate(items):
+        if tick is not None and not index & 255:
+            tick()
+        out.append(make(entry))
+    return out
+
+
+def type_dump_data(analysis: SwiftAnalysis, display: Optional[Mapping[str, str]] = None,
+                   plan: Optional[TypePlan] = None, tick: Tick = None) -> Dict[str, Any]:
+    """Everything the type dump lists, as JSON-ready data (what Save Type Dump (JSON)... writes).
+
+    Uncapped like :func:`type_dump`: every type, protocol, conformance,
+    associated type descriptor and other field descriptor.  Addresses are
+    hex strings.  A field descriptor that several types point at lists its
+    records once; the other types name that type in ``fields_listed_with``.
+    The warnings are the first :data:`~.recover.MAX_WARNINGS` kept;
+    ``warning_count`` counts all of them.  ``tick`` (a cancellation poll)
+    is called for every type.
+    """
+    plan = _plan(analysis, display, plan, tick)
+    listed: Dict[int, Tuple[int, str]] = {}
+    types = []
+    for item in analysis.types:
+        if tick is not None:
+            tick()
+        types.append(_json_type(item, display, plan.reason(item.address), listed))
+    return {
+        "format": TYPE_DUMP_FORMAT,
+        "version": TYPE_DUMP_VERSION,
+        "object_format": analysis.fmt,
+        "pointer_size": analysis.ptrsize,
+        "counts": {label.lower().replace(" ", "_"): int(value) for label, value in _counts(analysis)},
+        "types": types,
+        "protocols": _json_list(analysis.protocols, lambda protocol: {
+            "name": protocol.full_name, "descriptor": _hex(protocol.address),
+            "requirements": protocol.descriptor.num_requirements,
+            "associated_types": list(protocol.descriptor.associated_type_names),
+            "more_associated_types": protocol.descriptor.more_associated_types}, tick),
+        "conformances": _json_list(analysis.conformances, _json_conformance, tick),
+        "associated_types": _json_list(analysis.assoc_types, lambda info: _json_assoc(info, display), tick),
+        "other_field_descriptors": _json_list(analysis.orphan_field_descriptors,
+                                              lambda other: _json_other(other, display), tick),
+        "warnings": list(analysis.warnings),
+        "warning_count": analysis.warning_count,
+    }
+
+
+def type_dump_json(analysis: SwiftAnalysis, display: Optional[Mapping[str, str]] = None,
+                   plan: Optional[TypePlan] = None, tick: Tick = None) -> str:
+    """:func:`type_dump_data` as JSON text (ASCII only, indented, one trailing newline)."""
+    return json.dumps(type_dump_data(analysis, display, plan, tick), indent=2, ensure_ascii=True) + "\n"
 
 
 def markdown_report(analysis: SwiftAnalysis, title: str, name: str, applied: Sequence[Tuple[str, str]] = (),

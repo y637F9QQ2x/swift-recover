@@ -16,6 +16,7 @@ EXPECTED_COMMANDS = {
     f"{MENU}\\Recover Swift Types": "view",
     f"{MENU}\\Show Report (No Changes)": "view",
     f"{MENU}\\Save Type Dump...": "view",
+    f"{MENU}\\Save Type Dump (JSON)...": "view",
 }
 
 

@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
-__all__ = ["ELF_NAMES", "KEYS", "LEGACY_PREFIXES", "LIST_KEYS", "MACHO_NAMES", "RECORD_KEYS", "SwiftSections",
-           "canonical", "locate"]
+__all__ = ["COFF_PREFIX", "ELF_NAMES", "KEYS", "LEGACY_PREFIXES", "LIST_KEYS", "MACHO_NAMES", "RECORD_KEYS",
+           "SwiftSections", "canonical", "locate"]
 
 #: The canonical keys of the sections this plugin reads.
 KEYS = ("types", "types2", "fieldmd", "protos", "proto", "assocty", "reflstr", "typeref")
@@ -36,7 +36,10 @@ ELF_NAMES: Mapping[str, str] = MappingProxyType({
 })
 #: Section names of the reflection metadata of Swift before 5 (a different, unsupported format).
 LEGACY_PREFIXES = ("__swift3_", "__swift4_", "swift3_", "swift4_")
-#: Most Swift, legacy or unreadable section entries kept (other sections do not count).
+#: Prefix of the section names of the Swift 5 metadata in PE/COFF images (``.sw5tymd``, ``.sw5flmd``, ``.sw5prt``,
+#: ``.sw5prtc``, ``.sw5asty``, ``.sw5rfst``, ``.sw5tyrf`` and more, after SwiftRT-COFF.cpp), a format not read here.
+COFF_PREFIX = "sw5"
+#: Most Swift, legacy, PE/COFF or unreadable section entries kept (other sections do not count).
 _MAX_RANGES = 4096
 #: Most section entries looked at in all (each one that is not a Swift section costs one name lookup).
 _MAX_SECTIONS = 1 << 20
@@ -44,12 +47,14 @@ _MAX_SECTIONS = 1 << 20
 
 @dataclass(frozen=True)
 class SwiftSections:
-    """Address ranges per canonical key, the object format they say, legacy sections and warnings."""
+    """Address ranges per canonical key, the object format they say, legacy sections, warnings and the names of
+    PE/COFF Swift sections (``coff``: Swift 5 metadata in a format not read here)."""
 
     ranges: Mapping[str, Tuple[Tuple[int, int], ...]]
     fmt: Optional[str]
     legacy: Tuple[str, ...] = ()
     warnings: Tuple[str, ...] = ()
+    coff: Tuple[str, ...] = ()
 
     def get(self, key: str) -> Tuple[Tuple[int, int], ...]:
         return self.ranges.get(key, ())
@@ -79,11 +84,14 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
     headers), the ``__start_<name>``/``__stop_<name>`` symbols the linker
     defines are used instead.  Several sections with the same name are all
     kept; a record section whose size is not a multiple of 4 is cut down
-    with a warning.
+    with a warning.  PE/COFF Swift sections (``.sw5*``) are not read; their
+    names are listed in ``coff`` so that the caller can say why nothing was
+    found.
     """
     found: Dict[str, List[Tuple[int, int]]] = {key: [] for key in KEYS}
     warnings: List[str] = []
     legacy: List[str] = []
+    coff: List[str] = []
     macho = elf = False
     count = kept = 0
     for entry in sections:
@@ -92,6 +100,7 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
             warnings.append(f"more than {_MAX_SECTIONS} sections; the rest are ignored")
             break
         key: Optional[str] = None
+        unread: List[str] = legacy
         try:
             name, start, end = entry
             start, end = int(start), int(end)
@@ -102,7 +111,9 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
             if not short.startswith(LEGACY_PREFIXES):
                 key = MACHO_NAMES.get(short) or ELF_NAMES.get(short)
                 if key is None:
-                    continue
+                    if not short.startswith(COFF_PREFIX):
+                        continue
+                    unread = coff
         kept += 1
         if kept > _MAX_RANGES:
             warnings.append(f"more than {_MAX_RANGES} Swift sections; the rest are ignored")
@@ -110,7 +121,7 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
         if name is None:
             warnings.append("a section entry could not be read")
         elif key is None:
-            legacy.append(str(name))
+            unread.append(str(name))
         else:
             if short in MACHO_NAMES:
                 macho = True
@@ -139,7 +150,7 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
         _add(found, key, f"__start_{elf_name}", start, stop, warnings)
     fmt = "mach-o" if macho else "elf" if elf else None
     ranges = MappingProxyType({key: tuple(sorted(set(spans))) for key, spans in found.items()})
-    return SwiftSections(ranges, fmt, tuple(legacy), tuple(warnings))
+    return SwiftSections(ranges, fmt, tuple(legacy), tuple(warnings), tuple(coff))
 
 
 def _add(found: Dict[str, List[Tuple[int, int]]], key: str, name: str, start: int, end: int,

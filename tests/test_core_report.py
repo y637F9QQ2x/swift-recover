@@ -286,3 +286,95 @@ def test_the_stored_summary_keeps_every_type_one_analysis_can_create(monkeypatch
     monkeypatch.setattr(report, "MAX_STATE_NAMES", 3)
     summary = metadata_summary(analysis, names)
     assert summary["types_created"] == names[:3] and summary["types_created_truncated"] == 2
+
+
+def test_summary_of_a_pe_coff_image():
+    coff = SwiftAnalysis(8, False, None, SwiftSections({}, None, (), (), (".sw5tymd", ".sw5flmd")))
+    assert coff.coff == (".sw5tymd", ".sw5flmd") and coff.empty
+    text = "app has Swift metadata in PE/COFF sections (.sw5tymd, .sw5flmd); that format is not supported."
+    assert text in plaintext_report(coff, "T", "app")
+    assert md_escape(text) in markdown_report(coff, "T", "app")
+    legacy_first = SwiftAnalysis(8, False, None, SwiftSections({}, None, ("__swift3_typeref",), (), (".sw5tymd",)))
+    assert "before 5 (__swift3_typeref)" in plaintext_report(legacy_first, "T", "app")
+    assert "No Swift 5 reflection metadata found" in plaintext_report(
+        SwiftAnalysis(8, False, None, SwiftSections({}, None)), "T", "app")
+
+
+def test_json_type_dump_of_the_zoo():
+    import json
+
+    fx, analysis = zoo_analysis()
+    text = report.type_dump_json(analysis)
+    assert text.endswith("}\n") and text.isascii()
+    data = json.loads(text)
+    assert data == report.type_dump_data(analysis)
+    assert (data["format"], data["version"]) == (report.TYPE_DUMP_FORMAT, report.TYPE_DUMP_VERSION) == (
+        "swift-recover-types", 1)
+    assert data["object_format"] == "mach-o" and data["pointer_size"] == 8
+    assert data["counts"]["types"] == len(analysis.types) == len(data["types"])
+    # the same types in the same order as the plain-text dump
+    dump = type_dump(analysis)
+    assert [t["name"] for t in data["types"]] == [t.full_name for t in analysis.types]
+    for entry in data["types"]:
+        assert f"// {entry['name']}: " in dump
+    by_name = {t["name"]: t for t in data["types"]}
+    point = by_name["main.Point"]
+    assert point["kind"] == "struct" and point["descriptor"] == f"{fx.addr('desc:main.Point'):#x}"
+    assert point["fields"] == [{"name": "x", "type": "Swift.Int", "storage": None, "var": True, "offset": 0},
+                               {"name": "y", "type": "Swift.Int", "storage": None, "var": True, "offset": 8}]
+    assert point["cases"] == [] and point["layout"]["size"] == 16 and point["layout"]["offsets"] == [0, 8]
+    assert point["conformances"] == ["Swift.Equatable", "main.Container"]
+    assert point["typealiases"] == [{"protocol": "main.Container", "name": "Item", "type": "Swift.Int"}]
+    assert point["binary_ninja_type"] is True and point["reason"] is None and point["generic"] is False
+    dog = by_name["main.Dog"]
+    assert dog["superclass"] == "main.Animal"
+    assert dog["fields"][0]["storage"] == "weak" and dog["fields"][1]["var"] is False
+    shape = by_name["main.Shape"]
+    assert shape["fields"] == [] and [c["name"] for c in shape["cases"]] == ["circle", "node", "none"]
+    assert shape["cases"][1]["indirect"] is True and shape["cases"][2]["payload"] is None
+    box = by_name["main.Box"]
+    assert box["generic"] is True and box["binary_ninja_type"] is False and "generic" in box["reason"]
+    assert box["layout"] is None
+    assert [p["name"] for p in data["protocols"]] == [p.full_name for p in analysis.protocols]
+    assert data["protocols"][0]["associated_types"] == ["Item"]
+    assert len(data["conformances"]) == len(analysis.conformances)
+    assert any(c["type"] == "main.Point" and c["protocol"] == "Swift.Equatable" for c in data["conformances"])
+    assert len(data["associated_types"]) == len(analysis.assoc_types)
+    assert [o["kind"] for o in data["other_field_descriptors"]] == [
+        o.descriptor.kind_name for o in analysis.orphan_field_descriptors]
+    assert data["warnings"] == analysis.warnings and data["warning_count"] == analysis.warning_count
+
+
+def test_json_type_dump_lists_a_shared_field_descriptor_once_and_polls():
+    import json
+
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    first = b.struct("m.A", main, [("x", [b"Si"], 2)])
+    for name in ("m.B", "m.C"):
+        desc = b.struct(name, main, [], with_fields=False)
+        b.rel(b.items[desc], 16, f"fields:{first.split(':', 1)[-1]}")
+        b.items[desc].data[20:24] = (1).to_bytes(4, "little")
+    fx = b.build()
+    analysis = analyze(fx.image, locate(fx.sections, fx.symbols))
+    calls = []
+    data = json.loads(report.type_dump_json(analysis, tick=lambda: calls.append(1)))
+    entries = {t["name"]: t for t in data["types"]}
+    assert [f["name"] for f in entries["m.A"]["fields"]] == ["x"] and entries["m.A"]["fields_listed_with"] is None
+    for name in ("m.B", "m.C"):
+        assert entries[name]["fields"] == [] and entries[name]["fields_listed_with"] == "m.A"
+        assert entries[name]["field_descriptor"] == entries["m.A"]["field_descriptor"]
+    assert len(calls) >= len(analysis.types)
+
+
+def test_json_type_dump_escapes_and_handles_missing_names():
+    import json
+
+    fx, analysis = zoo_analysis()
+    point = analysis.types[0]
+    weird = dataclasses.replace(point, full_name="m.\x01\u00e9\udcff")
+    analysis.types[0] = weird
+    analysis.warn("bad \x00 byte")
+    text = report.type_dump_json(analysis)
+    assert text.isascii() and json.loads(text)["types"][0]["name"] == "m.\x01\u00e9\udcff"
+    assert json.loads(text)["warnings"][-1] == "bad \x00 byte"

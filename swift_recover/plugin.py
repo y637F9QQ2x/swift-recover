@@ -22,11 +22,11 @@ import binaryninja as bn
 from . import bn_adapter as adapter
 from .core.errors import AnalysisCancelled, cancel_poll
 from .core.recover import RecoverOptions, SwiftAnalysis, analyze, pure_names
-from .core.report import markdown_report, plaintext_report, type_dump
+from .core.report import markdown_report, plaintext_report, type_dump, type_dump_json
 from .core.sections import locate
 from .core.structs import TypePlan, plan_types
 
-__all__ = ["MENU", "SETTINGS", "SETTINGS_GROUP", "DumpTask", "Options", "RecoverTask", "register"]
+__all__ = ["MENU", "SETTINGS", "SETTINGS_GROUP", "DumpTask", "JsonDumpTask", "Options", "RecoverTask", "register"]
 
 MENU = "Swift Metadata Recover"
 SETTINGS_GROUP = "swift_recover"
@@ -329,6 +329,9 @@ class _Task(bn.BackgroundTaskThread):
         if analysis.legacy:
             text = (f"{_file_name(self.bv)} has reflection metadata of a Swift version before 5 "
                     f"({', '.join(analysis.legacy[:4])}), which is not supported; nothing was changed.")
+        elif analysis.sections.empty and analysis.coff:
+            text = (f"{_file_name(self.bv)} has Swift metadata in PE/COFF sections ({', '.join(analysis.coff[:4])}), "
+                    "which is not supported; nothing was changed.")
         elif analysis.sections.empty:
             text = (f"No Swift 5 reflection metadata found in {_file_name(self.bv)}: the view has no __swift5_* "
                     "or swift5_* sections (nor __start_swift5_*/__stop_swift5_* symbols); nothing was changed.")
@@ -374,9 +377,15 @@ class RecoverTask(_Task):
 class DumpTask(_Task):
     """Write the plain-text declarations to ``path``."""
 
+    LABEL = "writing the type dump"
+    WHAT = "the declarations"
+
     def __init__(self, bv, path: str, options: Optional[Options] = None) -> None:
-        super().__init__(bv, "writing the type dump", options)
+        super().__init__(bv, self.LABEL, options)
         self.path = path
+
+    def _render(self, analysis: SwiftAnalysis) -> str:
+        return type_dump(analysis, self.display, self.plan, self._tick())
 
     def _run(self) -> None:
         analysis = self._analyze()
@@ -384,16 +393,26 @@ class DumpTask(_Task):
             self._nothing_found(analysis, False)
             self.completed = False
             return
-        self._progress("Writing the type dump")
-        text = type_dump(analysis, self.display, self.plan, self._tick())
+        self._progress(self.LABEL[0].upper() + self.LABEL[1:])
+        text = self._render(analysis)
         target = Path(self.path)
         try:
             target.write_text(text, encoding="utf-8", newline="\n")
         except OSError as exc:
             _notify(f"Could not write {target}: {exc}", level="error")
             return
-        _notify(f"Wrote the declarations of {len(analysis.types)} Swift types of {_file_name(self.bv)} to {target}.")
+        _notify(f"Wrote {self.WHAT} of {len(analysis.types)} Swift types of {_file_name(self.bv)} to {target}.")
         self.completed = True
+
+
+class JsonDumpTask(DumpTask):
+    """Write the recovered types, protocols, conformances and warnings to ``path`` as JSON."""
+
+    LABEL = "writing the JSON type dump"
+    WHAT = "the JSON type dump"
+
+    def _render(self, analysis: SwiftAnalysis) -> str:
+        return type_dump_json(analysis, self.display, self.plan, self._tick())
 
 
 # --------------------------------------------------------------------------- commands
@@ -448,6 +467,17 @@ def save_type_dump(bv) -> Optional[DumpTask]:
     return _launch(bv, lambda: DumpTask(bv, str(path)))  # type: ignore[return-value]
 
 
+def save_type_dump_json(bv) -> Optional[JsonDumpTask]:
+    """Command: ask for a file and write the recovered types to it as JSON."""
+    if bv is None:
+        raise ValueError("Save Type Dump (JSON) needs a view")
+    path = bn.get_save_filename_input("Save the Swift type dump (JSON) to", "JSON files (*.json)",
+                                      f"{_file_name(bv)}.swift-types.json")
+    if not path:
+        return None
+    return _launch(bv, lambda: JsonDumpTask(bv, str(path)))  # type: ignore[return-value]
+
+
 def _has_view(bv) -> bool:
     return bv is not None
 
@@ -459,6 +489,8 @@ COMMANDS = (
      show_report_command, _has_view),
     ("register", "Save Type Dump...", "Write the recovered Swift declarations to a text file",
      save_type_dump, _has_view),
+    ("register", "Save Type Dump (JSON)...", "Write the recovered Swift types and conformances to a JSON file",
+     save_type_dump_json, _has_view),
 )
 
 

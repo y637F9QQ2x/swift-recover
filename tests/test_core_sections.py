@@ -91,3 +91,19 @@ def test_locate_bounds_the_entries_it_looks_at(monkeypatch):
     monkeypatch.setattr(module, "_MAX_SECTIONS", 100)
     found = locate([("x", i, i + 1) for i in range(200)] + [("swift5_fieldmd", 0, 4)])
     assert any("more than 100 sections" in w for w in found.warnings) and found.get("fieldmd") == ()
+
+
+def test_locate_lists_pe_coff_swift_sections_as_unsupported():
+    """PE/COFF images keep the Swift 5 metadata in ``.sw5*`` sections (SwiftRT-COFF.cpp); they are named, not read."""
+    found = locate([(".text", 0, 0x10), (".sw5tymd", 0x10, 0x20), (".sw5flmd", 0x20, 0x30), ("sw5prtc", 0x30, 0x34),
+                    (".swift5x", 0x34, 0x38)])
+    assert found.empty and found.fmt is None and found.legacy == () and found.warnings == ()
+    assert found.coff == (".sw5tymd", ".sw5flmd", "sw5prtc")
+    mixed = locate([(".sw5tymd", 0, 8), ("__swift5_types", 8, 12), ("__swift3_typeref", 12, 16)])
+    assert not mixed.empty and mixed.coff == (".sw5tymd",) and mixed.legacy == ("__swift3_typeref",)
+    assert locate([("__swift5_types", 0, 4)]).coff == ()
+
+
+def test_pe_coff_sections_count_against_the_swift_section_cap():
+    found = locate((f".sw5rfst{i}", i, i + 1) for i in range(5000))
+    assert len(found.coff) == 4096 and any("more than 4096 Swift sections" in w for w in found.warnings)

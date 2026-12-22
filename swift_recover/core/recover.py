@@ -162,6 +162,11 @@ class SwiftAnalysis:
         return self.sections.legacy
 
     @property
+    def coff(self) -> Tuple[str, ...]:
+        """Names of PE/COFF Swift sections (``.sw5*``), a format this plugin does not read."""
+        return self.sections.coff
+
+    @property
     def empty(self) -> bool:
         return not (self.types or self.protocols or self.conformances or self.field_descriptors or self.assoc_types)
 
