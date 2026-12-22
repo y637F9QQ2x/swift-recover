@@ -86,9 +86,12 @@ def test_a_name_longer_than_the_cap():
     b.items[long_name].fixups = [f for f in b.items[long_name].fixups if f[0] != 8]
     b.rel(b.items[long_name], 8, b.cstring("L" * 5000))
     b.struct("m.Fine", main, [])
-    analysis = run(b.build())
-    assert [t.full_name for t in analysis.types] == ["m.Fine"]
-    assert any("longer than 4096 bytes" in w for w in analysis.warnings)
+    fx = b.build()
+    analysis = run(fx)
+    # the type is kept, unnamed, with its field; only its name is lost (and warned about)
+    assert [t.full_name for t in analysis.types] == [f"m.<unnamed {fx.addr(long_name):#x}>", "m.Fine"]
+    assert len(analysis.types[0].fields) == 1 and analysis.types[0].descriptor.bad_name
+    assert any("kept unnamed" in w and "longer than 4096 bytes" in w for w in analysis.warnings)
 
 
 def test_a_huge_field_type_name():

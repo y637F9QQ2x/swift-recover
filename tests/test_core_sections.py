@@ -71,5 +71,23 @@ def test_locate_legacy_bad_entries_and_nothing():
 
 
 def test_locate_caps_the_number_of_sections():
-    found = locate((("x", i, i + 1) for i in range(5000)))
-    assert any("more than 4096 sections" in w for w in found.warnings)
+    found = locate((("__swift5_reflstr", i, i + 1) for i in range(5000)))
+    assert any("more than 4096 Swift sections" in w for w in found.warnings)
+    assert len(found.get("reflstr")) == 4096
+
+
+def test_other_sections_do_not_count_against_the_swift_section_cap():
+    # An ELF object built with -ffunction-sections: thousands of sections that sort before the Swift ones.
+    sections = [(f".text.f{i:05}", 0x100000 + 16 * i, 0x100000 + 16 * i + 16) for i in range(10000)]
+    sections += [("swift5_type_metadata", 0x10, 0x18), ("swift5_fieldmd", 0x20, 0x40)]
+    found = locate(sections)
+    assert found.fmt == "elf" and found.warnings == ()
+    assert found.get("types") == ((0x10, 0x18),) and found.get("fieldmd") == ((0x20, 0x40),)
+
+
+def test_locate_bounds_the_entries_it_looks_at(monkeypatch):
+    from swift_recover.core import sections as module
+
+    monkeypatch.setattr(module, "_MAX_SECTIONS", 100)
+    found = locate([("x", i, i + 1) for i in range(200)] + [("swift5_fieldmd", 0, 4)])
+    assert any("more than 100 sections" in w for w in found.warnings) and found.get("fieldmd") == ()

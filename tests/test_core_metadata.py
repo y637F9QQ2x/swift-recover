@@ -263,3 +263,14 @@ def test_offset_limits_become_reasons():
     table = ContextTable(fx.image)
     found = find_layouts(fx.image, [table.get(fx.addr("desc:m.T"))], False, max_offsets=1)
     assert found[fx.addr("desc:m.T")].startswith("the field offsets of this analysis are more than it reads")
+
+
+def test_a_capped_pointer_search_says_so(monkeypatch):
+    from swift_recover.core import metadata
+
+    def build(b, m):
+        desc = b.struct("m.T", m, [("a", [b"Si"], 0), ("b", [b"Si"], 0)])
+        b.value_metadata("m.T", desc, b.vwt("m.T", 16), [8, 0])
+    monkeypatch.setattr(metadata, "MAX_HITS", 1)
+    assert single(build) == ("no valid static metadata among the first 1 pointers to the descriptor (there are at "
+                             "least 1; only the first 1 were checked)")

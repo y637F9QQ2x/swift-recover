@@ -37,7 +37,9 @@ MAX_ASSOCIATED_LINES = 64
 #: Longest declaration header (``struct main.Point : Swift.Equatable {``).
 MAX_HEADER = 2048
 MAX_SHOWN = 256
-MAX_STATE_NAMES = 100_000
+#: Most created type names the stored summary keeps: at least the types one analysis reads and plans
+#: (``RecoverOptions.max_types``); any past it are counted in ``types_created_truncated``.
+MAX_STATE_NAMES = 1 << 20
 #: Longest type name the stored summary keeps (longer names are left out, never cut).
 MAX_STATE_NAME = 4096
 #: Longest fingerprint the stored summary keeps.
@@ -324,6 +326,14 @@ def _counts(analysis: SwiftAnalysis) -> List[Tuple[str, int]]:
     ]
 
 
+def _capped_counts(analysis: SwiftAnalysis) -> List[Tuple[str, Any]]:
+    """Counts that reached a cap, as "at least N" (kept out of :func:`_counts`, whose values are exact)."""
+    stats = analysis.stats
+    if stats.get("references_capped"):
+        return [("Data references found", f"at least {stats.get('references', len(analysis.references))}")]
+    return []
+
+
 def _summary(analysis: SwiftAnalysis, name: str) -> str:
     if analysis.empty:
         if analysis.legacy:
@@ -479,6 +489,7 @@ def markdown_report(analysis: SwiftAnalysis, title: str, name: str, applied: Seq
     plan = _plan(analysis, display, plan, tick)
     lines += ["| Count | Value |", "|---|---|"]
     lines += [f"| {md_escape(label)} | {value} |" for label, value in _counts(analysis)]
+    lines += [f"| {label} | {value} |" for label, value in _capped_counts(analysis)]
     lines += [f"| Binary Ninja types planned | {len(plan.structs) + len(plan.enums)} |", ""]
     if applied:
         lines += ["## Changes to the view", "", "| Change | Count |", "|---|---|"]
@@ -514,7 +525,7 @@ def plaintext_report(analysis: SwiftAnalysis, title: str, name: str, applied: Se
     lines = [plain(title), "", plain(_summary(analysis, name), 4096), ""]
     if not analysis.empty:
         plan = _plan(analysis, display, plan, tick)
-        lines += [f"{label}: {value}" for label, value in _counts(analysis)] + [""]
+        lines += [f"{label}: {value}" for label, value in _counts(analysis) + _capped_counts(analysis)] + [""]
         if applied:
             lines += ["Changes to the view:"] + [f"  {plain(label)}: {plain(value)}" for label, value in applied]
             lines.append("")
@@ -546,13 +557,18 @@ def metadata_summary(analysis: SwiftAnalysis, created: Iterable[str] = (),
     out, never cut, so a stored name always equals the type's name.
     ``type_fingerprints`` maps each of them to the fingerprint of the type as
     it was created, so a later run can tell whether the user changed it.
+    Names past :data:`MAX_STATE_NAMES` are counted in
+    ``types_created_truncated`` (present only when there are any).
     """
-    names = [_escape_controls(name) for name in list(created)[:MAX_STATE_NAMES]
+    every = list(created)
+    names = [_escape_controls(name) for name in every[:MAX_STATE_NAMES]
              if isinstance(name, str) and len(name) <= MAX_STATE_NAME]
     summary: Dict[str, Any] = {"format": METADATA_FORMAT, "version": METADATA_VERSION}
     for label, value in _counts(analysis):
         summary[label.lower().replace(" ", "_")] = int(value)
     summary["types_created"] = names
+    if len(every) > MAX_STATE_NAMES:
+        summary["types_created_truncated"] = len(every) - MAX_STATE_NAMES
     prints = fingerprints or {}
     summary["type_fingerprints"] = {name: prints[name] for name in names
                                     if isinstance(prints.get(name), str) and len(prints[name]) <= MAX_FINGERPRINT}

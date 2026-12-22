@@ -203,3 +203,60 @@ def test_class_names_and_associated_type_names_are_read_through_the_cache():
     names = [record_name for descriptor in found for record_name, _type in descriptor.records]
     assert names == ["Item"] * 3 and len({id(text) for text in names}) == 1
     assert parse_assoc(fx.image, fx.addr(one), None, None, strings).records[1][0] is names[0]
+
+
+def _unreadable(item, offset):
+    """Point the relative pointer at ``offset`` of ``item`` far outside the image (its target cannot be read)."""
+    item.fixups = [f for f in item.fixups if f[0] != offset]
+    item.data[offset:offset + 4] = (0x7FFFFFF0).to_bytes(4, "little")
+
+
+def _null(item, offset):
+    item.fixups = [f for f in item.fixups if f[0] != offset]
+    item.data[offset:offset + 4] = bytes(4)
+
+
+def test_a_bad_associated_type_name_keeps_the_descriptor_and_the_walk_goes_on():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    b.struct("m.T", main, [])
+    first = b.assoc([b"Si"], [b"SQ"], [("Item", [b"Si"]), ("Other", [b"SS"]), ("Third", [b"Sb"])])
+    b.assoc([b"SS"], [b"SQ"], [("Next", [b"Si"])])
+    item = b.items[first]
+    _null(item, 0)            # the conforming type name: a null pointer
+    _null(item, 16)           # the first record's name: a null pointer
+    _unreadable(item, 28)     # the second record's type: outside the image
+    _unreadable(item, 32)     # the third record's name: outside the image
+    fx = b.build()
+    start, end = section(fx, "__swift5_assocty")
+    found, warnings = walk_assocty(fx.image, start, end, strings=CStringCache(fx.image))
+    assert warnings == [] and len(found) == 2
+    bad, good = found
+    assert bad.conforming is None and bad.protocol.raw == b"SQ" and len(bad.records) == 3 and bad.size == 16 + 3 * 8
+    assert bad.records[0][0] == "" and bad.records[0][1].raw == b"Si"
+    assert bad.records[1][0] == "Other" and bad.records[1][1] is None
+    assert bad.records[2][0] == "" and bad.records[2][1].raw == b"Sb"
+    assert len(bad.errors) == 4 and bad.errors[0].startswith("conforming type")
+    assert [(name, mangled.raw) for name, mangled in good.records] == [("Next", b"Si")] and good.errors == ()
+
+
+def test_a_name_past_the_mangled_name_cap_keeps_the_record(monkeypatch):
+    from swift_recover.core import mangled
+
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    b.struct("m.T", main, [])
+    label = b.assoc([ref("desc:m.T")], [b"SQ"], [("Item", [ref("desc:m.T")])])
+    fx = b.build()
+    monkeypatch.setattr(mangled, "MAX_REFS", 0)   # every name with a symbolic reference is past the cap
+    descriptor = parse_assoc(fx.image, fx.addr(label))
+    assert descriptor.conforming is None and descriptor.protocol.raw == b"SQ"
+    assert descriptor.records == (("Item", None),) and len(descriptor.errors) == 2
+    assert all("symbolic references" in error for error in descriptor.errors)
+
+
+def test_an_unreadable_objc_class_name_keeps_the_conformance():
+    conformance = parse_conformance(conformance_image(2 << 3, reference=0x7000), 0x1000)
+    assert conformance.type_kind == DIRECT_OBJC_CLASS_NAME and conformance.objc_name is None
+    assert "Objective-C class name could not be read" in conformance.error
+    assert parse_conformance(conformance_image(2 << 3, reference=0x30), 0x1000).error == ""

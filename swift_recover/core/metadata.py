@@ -269,6 +269,10 @@ def find_layouts(image: MemoryImage, types: Sequence[ContextDescriptor], objc_in
             layouts[descriptor.address] = f"ambiguous: {len(found)} static metadata candidates disagree"
         elif reasons:
             layouts[descriptor.address] = reasons[0]
+        elif len(hits) >= MAX_HITS:
+            layouts[descriptor.address] = (f"no valid static metadata among the first {len(hits)} pointers to the "
+                                           f"descriptor (there are at least {len(hits)}; only the first {MAX_HITS} "
+                                           "were checked)")
         elif hits:
             layouts[descriptor.address] = (f"no valid static metadata among the {len(hits)} pointers to the "
                                            "descriptor")

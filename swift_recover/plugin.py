@@ -295,7 +295,14 @@ class _Task(bn.BackgroundTaskThread):
         if self.options.use_demangler:
             if entry.display is None:
                 self._progress("Demangling type names")
-                entry.display = adapter.demangle_names(self.bv, pure_names(analysis, tick=self._tick()),
+
+                def note(text: str) -> None:
+                    shown = len(analysis.warnings)
+                    analysis.warn(text)
+                    if shown >= 20:  # past the warnings logged below
+                        adapter.log("warn", text)
+
+                entry.display = adapter.demangle_names(self.bv, pure_names(analysis, tick=self._tick(), warn=note),
                                                        self._cancelled)
             self.display = dict(entry.display)
         for warning in analysis.warnings[:20]:

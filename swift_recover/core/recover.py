@@ -326,6 +326,8 @@ def _types(run: _Run, options: RecoverOptions) -> None:
         if not descriptor.is_type:
             run.analysis.warn(f"the type list points at a {descriptor.kind_name} descriptor at {address:#x}")
             continue
+        if descriptor.name_error:
+            run.analysis.warn(lambda: f"the type descriptor at {address:#x} is kept unnamed: {descriptor.name_error}")
         item = SwiftType(descriptor, run.table.full_name(address))
         run.analysis.types.append(item)
         run.by_address[address] = item
@@ -386,6 +388,9 @@ class _FieldIndex:
         found = self.fields.get(descriptor.address)
         if found is None:
             run = self.run
+            if descriptor.error:
+                run.analysis.warn(lambda: f"the field descriptor at {descriptor.address:#x} of {owner or '<unnamed>'}: "
+                                          f"{descriptor.error}")
             infos = []
             for index, record in enumerate(descriptor.records):
                 if not index & 255:
@@ -447,6 +452,9 @@ def _protocol_target(run: _Run, target: Optional[Target]) -> Tuple[str, Optional
     if known is None:
         known = run.protocols[target.address] = SwiftProtocol(descriptor, run.table.full_name(target.address))
         run.analysis.protocols.append(known)
+        if descriptor.name_error:
+            run.analysis.warn(lambda: f"the protocol descriptor at {target.address:#x} is kept: "
+                                      f"{descriptor.name_error}")
         if descriptor.more_associated_types:
             name = known.full_name
             run.analysis.warn(lambda: f"the protocol {name} names {descriptor.more_associated_types} associated "
@@ -499,6 +507,8 @@ def _conformances(run: _Run) -> None:
         except ParseError as exc:
             analysis.warn(f"the conformance descriptor at {address:#x} could not be read: {exc}")
             continue
+        if conformance.error:
+            analysis.warn(lambda: f"the conformance descriptor at {address:#x}: {conformance.error}")
         protocol_name, protocol_address = _protocol_target(run, conformance.protocol)
         type_name, type_address = _conforming_type(run, conformance)
         info = ConformanceInfo(conformance, type_name, protocol_name, type_address, protocol_address)
@@ -526,11 +536,15 @@ def _assoc(run: _Run) -> None:
             analysis.warn(text)
         for index, descriptor in enumerate(found):
             run.check(index, f"Reading associated types ({index}/{len(found)})")
+            for error in descriptor.errors:
+                analysis.warn(lambda error=error, at=descriptor.address:
+                              f"the associated type descriptor at {at:#x}: {error}")
             conforming = run.type_text(descriptor.conforming)
             info = AssocInfo(descriptor, conforming, run.type_text(descriptor.protocol),
                              tuple((name, run.type_text(mangled)) for name, mangled in descriptor.records))
             analysis.assoc_types.append(info)
-            owner = run.by_address.get(_single_ref(descriptor.conforming) or -1)
+            single = _single_ref(descriptor.conforming) if descriptor.conforming is not None else None
+            owner = run.by_address.get(single or -1)
             if owner is None and conforming.text is not None:
                 owner = by_name.get(conforming.text)
             if owner is not None:
@@ -626,8 +640,17 @@ class _References:
 
 
 def _references(run: _Run) -> List[Tuple[int, int]]:
-    """The relative pointers that were followed, as ``(source, target)`` (at most :data:`MAX_REFERENCES`)."""
+    """The relative pointers that were followed, as ``(source, target)`` (at most :data:`MAX_REFERENCES`; reaching
+    the cap is warned about, with the count as "at least")."""
     refs = _References(run.image)
+    pairs = _collect_references(run, refs)
+    if refs.full:
+        run.analysis.warn(f"at least {MAX_REFERENCES} data references were found; only the first {MAX_REFERENCES} "
+                          "are added")
+    return pairs
+
+
+def _collect_references(run: _Run, refs: _References) -> List[Tuple[int, int]]:
     lists = [(key, span) for key in ("types", "types2", "protos", "proto") for span in run.analysis.ranges.get(key, [])]
     for key, (start, end) in lists:
         mask = 0 if key == "proto" else 3
@@ -716,27 +739,35 @@ def _stats(run: _Run) -> Dict[str, int]:
         "modules": len(analysis.modules),
         "extensions": len(analysis.extensions),
         "references": len(analysis.references),
+        "references_capped": int(len(analysis.references) >= MAX_REFERENCES),
         "warnings": analysis.warning_count,
     }
 
 
 def pure_names(analysis: SwiftAnalysis, limit: int = MAX_PURE_NAMES,
-               tick: Optional[Callable[[], None]] = None) -> List[str]:
+               tick: Optional[Callable[[], None]] = None,
+               warn: Optional[Callable[[str], None]] = None) -> List[str]:
     """The distinct pure-text names this renderer could not render (for Binary Ninja's demangler).
 
     Types that point at one field descriptor share its records, and the
     records each list holds are looked at once, so the work follows the
     records of the image, not types times records.  ``tick`` (a
     cancellation poll that may raise) is called for every type and every
-    256 records.
+    256 records.  At most ``limit`` names are returned; when there are
+    more, ``warn`` is told so.
     """
     found: Dict[str, None] = {}
     visited: Set[int] = set()
+    more = False
 
     def add(text: TypeText) -> bool:
+        nonlocal more
         if text.text is None and text.pure is not None and text.pure not in found:
+            if len(found) >= limit:
+                more = True
+                return False
             found[text.pure] = None
-        return len(found) < limit
+        return True
 
     def add_all(key: int, texts: Iterable[TypeText]) -> bool:
         if key in visited:
@@ -765,4 +796,7 @@ def pure_names(analysis: SwiftAnalysis, limit: int = MAX_PURE_NAMES,
         if not (add(info.conforming) and add(info.protocol) and
                 add_all(id(info.records), (text for _name, text in info.records))):
             break
-    return list(found)[:limit]
+    if more and warn is not None:
+        warn(f"more than {limit} type names need the demangler; only the first {limit} are demangled, the rest are "
+             "shown in their escaped mangled form")
+    return list(found)

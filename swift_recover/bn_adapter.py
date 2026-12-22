@@ -1107,7 +1107,11 @@ def apply_analysis(bv, analysis: SwiftAnalysis, options: ApplyOptions = ApplyOpt
         owned = created if options.types else previous
         names = sorted(owned)
         prints = {name: value for name, value in owned.items() if value is not None}
-        bv.store_metadata(METADATA_KEY, metadata_summary(analysis, names, prints))
+        stored = metadata_summary(analysis, names, prints)
+        if stored.get("types_created_truncated"):
+            log("warn", f"{stored['types_created_truncated']} created types are past the cap of the stored "
+                        "summary; a later run treats them as user types")
+        bv.store_metadata(METADATA_KEY, stored)
     except Exception as exc:
         log("debug", f"could not store metadata: {exc}")
     return summary

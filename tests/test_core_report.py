@@ -274,3 +274,15 @@ def test_reports_stop_at_the_line_budget(monkeypatch):
         assert "// ... 1 more protocols (Save Type Dump... writes all of them)" in text
         assert "// ... 3 more conformances (Save Type Dump... writes all of them)" in text
     assert "class main.Animal {" in type_dump(analysis)
+
+
+def test_the_stored_summary_keeps_every_type_one_analysis_can_create(monkeypatch):
+    from swift_recover.core.recover import RecoverOptions
+
+    assert report.MAX_STATE_NAMES >= RecoverOptions().max_types
+    analysis = SwiftAnalysis(8, False, None, SwiftSections({}, None))
+    names = [f"m.T{index}" for index in range(5)]
+    assert "types_created_truncated" not in metadata_summary(analysis, names)
+    monkeypatch.setattr(report, "MAX_STATE_NAMES", 3)
+    summary = metadata_summary(analysis, names)
+    assert summary["types_created"] == names[:3] and summary["types_created_truncated"] == 2

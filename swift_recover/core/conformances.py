@@ -55,6 +55,8 @@ class Conformance:
     objc_name: Optional[str]
     witness_table: Optional[int]
     flags: int
+    #: Why the Objective-C class name could not be read (``objc_name`` is then ``None``).
+    error: str = ""
 
     @property
     def retroactive(self) -> bool:
@@ -75,13 +77,18 @@ class Conformance:
 
 @dataclass(frozen=True)
 class AssocTypeDescriptor:
-    """An associated type descriptor: the conforming type, the protocol and ``(name, type)`` records."""
+    """An associated type descriptor: the conforming type, the protocol and ``(name, type)`` records.
+
+    A name or type that cannot be read is ``None`` (a record name ``""``)
+    and the problem is in ``errors``; the record keeps its place.
+    """
 
     address: int
-    conforming: MangledName
-    protocol: MangledName
+    conforming: Optional[MangledName]
+    protocol: Optional[MangledName]
     records: Tuple[Tuple[str, Optional[MangledName]], ...]
     record_size: int = 8
+    errors: Tuple[str, ...] = ()
 
     @property
     def size(self) -> int:
@@ -165,16 +172,20 @@ def parse_conformance(image: MemoryImage, addr: int, strings: Optional[CStringCa
     reference = image.rel_direct(addr + 4, nullable=False)
     type_target: Optional[Target] = None
     objc_name: Optional[str] = None
+    error = ""
     if kind == DIRECT_TYPE_DESCRIPTOR:
         type_target = Target(reference, None)
     elif kind in (INDIRECT_TYPE_DESCRIPTOR, INDIRECT_OBJC_CLASS):
         type_target = _resolve_slot(image, reference)  # type: ignore[arg-type]
     elif kind == DIRECT_OBJC_CLASS_NAME:
-        objc_name, _bad = read_cstring(image, reference, strings)  # type: ignore[arg-type]
+        try:
+            objc_name, _bad = read_cstring(image, reference, strings)  # type: ignore[arg-type]
+        except ParseError as exc:
+            error = f"the Objective-C class name could not be read: {exc}"
     else:
         raise ParseError(f"conformance of unknown type reference kind {kind}", addr)
     witness_table = image.rel_direct(addr + 8, nullable=True)
-    return Conformance(addr, protocol, kind, type_target, objc_name, witness_table, flags)
+    return Conformance(addr, protocol, kind, type_target, objc_name, witness_table, flags, error)
 
 
 def parse_assoc(image: MemoryImage, addr: int, names: Optional[NameCache] = None,
@@ -195,24 +206,38 @@ def parse_assoc(image: MemoryImage, addr: int, names: Optional[NameCache] = None
         raise ParseError(f"implausible associated type record size {record_size}", addr)
     if count * record_size > remaining - _ASSOC_HEADER:
         raise ParseError(f"{count} associated type records do not fit in the data", addr)
-    conforming = read_name(image, image.rel_direct(addr, nullable=False), names)  # type: ignore[arg-type]
-    protocol = read_name(image, image.rel_direct(addr + 4, nullable=False), names)  # type: ignore[arg-type]
+    errors: List[str] = []
+
+    def mangled(field: int, nullable: bool, what: str) -> Optional[MangledName]:
+        try:
+            target = image.rel_direct(field, nullable=nullable)
+            return read_name(image, target, names) if target is not None else None
+        except ParseError as exc:
+            errors.append(f"{what}: {exc}")
+            return None
+
+    conforming = mangled(addr, False, "conforming type")
+    protocol = mangled(addr + 4, False, "protocol")
     records: List[Tuple[str, Optional[MangledName]]] = []
     for index in range(count):
         if tick is not None and not index & 63:
             tick()
         at = addr + _ASSOC_HEADER + index * record_size
-        name_at = image.rel_direct(at, nullable=False)
-        name, _bad = read_cstring(image, name_at, strings)  # type: ignore[arg-type]
-        target = image.rel_direct(at + 4, nullable=True)
-        records.append((name, read_name(image, target, names) if target is not None else None))
-    return AssocTypeDescriptor(addr, conforming, protocol, tuple(records), record_size)
+        name = ""
+        try:
+            name_at = image.rel_direct(at, nullable=False)
+            name, _bad = read_cstring(image, name_at, strings)  # type: ignore[arg-type]
+        except ParseError as exc:
+            errors.append(f"associated type {index}: {exc}")
+        records.append((name, mangled(at + 4, True, f"associated type {name or index}")))
+    return AssocTypeDescriptor(addr, conforming, protocol, tuple(records), record_size, tuple(errors))
 
 
 def walk_assocty(image: MemoryImage, start: int, end: int, tick: Optional[Callable[[], None]] = None,
                  names: Optional[NameCache] = None,
                  strings: Optional[CStringCache] = None) -> Tuple[List[AssocTypeDescriptor], List[str]]:
-    """Every associated type descriptor laid out back to back in ``start..end`` (stops at the first bad one)."""
+    """Every associated type descriptor laid out back to back in ``start..end`` (stops at the first one whose
+    header is bad; a name that cannot be read is kept in the descriptor's ``errors``)."""
     found: List[AssocTypeDescriptor] = []
     warnings: List[str] = []
     pos = start

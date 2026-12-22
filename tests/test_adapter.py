@@ -706,3 +706,14 @@ def test_references_to_addresses_the_view_does_not_have_are_dropped():
     summary = adapter.apply_analysis(view, analysis)
     assert summary.references == len(analysis.references) - 1 and summary.errors == 0
     assert all(target != outside for _source, target in view.data_refs)
+
+
+def test_created_types_past_the_stored_cap_are_warned_about(monkeypatch):
+    from swift_recover.core import report
+
+    monkeypatch.setattr(report, "MAX_STATE_NAMES", 2)
+    _fx, view, _analysis, summary = applied()
+    assert summary.structures + summary.enumerations > 2
+    stored = view.query_metadata(adapter.METADATA_KEY)
+    assert len(stored["types_created"]) == 2 and stored["types_created_truncated"] > 0
+    assert any(level == "warn" and "past the cap of the stored summary" in t for level, t, _g in bn.LOG)

@@ -362,3 +362,107 @@ def test_pure_names_poll_for_every_type():
     ticks = []
     assert pure_names(analysis, tick=lambda: ticks.append(1)) == ["x"]
     assert len(ticks) >= len(analysis.types) + len(analysis.assoc_types)
+
+
+def _unreadable(item, offset):
+    """Point the relative pointer at ``offset`` of ``item`` far outside the image (its target cannot be read)."""
+    item.fixups = [f for f in item.fixups if f[0] != offset]
+    item.data[offset:offset + 4] = (0x7FFFFFF0).to_bytes(4, "little")
+
+
+def test_a_type_whose_name_cannot_be_read_is_kept_unnamed():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    b.struct("m.A", main, [("x", [b"Si"], 0)])
+    b.struct("m.B", main, [("y", [b"Si"], 0)])
+    protocol = b.protocol("m.P", main)
+    b.conformance(protocol, 0, "desc:m.A")
+    _unreadable(b.items["desc:m.A"], 8)
+    _unreadable(b.items[protocol], 8)
+    fx = b.build()
+    analysis = run(fx)
+    a = analysis.type_at(fx.addr("desc:m.A"))
+    assert a is not None and a.descriptor.name == "" and a.descriptor.bad_name and len(a.fields) == 1
+    assert a.full_name == f"m.<unnamed {fx.addr('desc:m.A'):#x}>"
+    assert [t.full_name for t in analysis.types][1] == "m.B" and len(analysis.protocols) == 1
+    assert len(a.conformances) == 1
+    assert sum("the name could not be read" in w for w in analysis.warnings) == 2
+    assert sum("is kept unnamed" in w for w in analysis.warnings) == 1
+
+
+def test_types_past_the_string_budget_are_kept(monkeypatch):
+    from swift_recover.core import context
+
+    fx = zoo()
+    full = run(fx)
+    monkeypatch.setattr(context, "MAX_STRING_CHARS", 0)   # no name can be read
+    analysis = run(fx)
+    assert len(analysis.types) == len(full.types) and len(analysis.protocols) == len(full.protocols)
+    assert len(analysis.conformances) == len(full.conformances)
+    assert all(t.descriptor.name == "" for t in analysis.types)
+    assert all(p.descriptor.name == "" and "associated type names" in p.descriptor.name_error
+               for p in analysis.protocols)
+    assert sum("kept unnamed" in w for w in analysis.warnings) == len(full.types)
+
+
+def test_an_unreadable_objc_class_name_keeps_the_conformance_in_the_analysis():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    protocol = b.protocol("m.P", main)
+    label = b.conformance(protocol, 2, "NSThing")
+    _unreadable(b.items[label], 4)
+    fx = b.build()
+    analysis = run(fx)
+    assert [info.type_name for info in analysis.conformances] == ["<unnamed ObjC class>"]
+    assert any("Objective-C class name could not be read" in w for w in analysis.warnings)
+
+
+def test_an_unreadable_field_descriptor_type_name_is_warned_about():
+    b = SwiftImageBuilder()
+    main = b.module("m")
+    b.struct("m.A", main, [("x", [b"Si"], 0)])
+    b.orphan_fields("Other", [b"So8NSObjectC"], 7, [("y", [b"Si"], 0)])
+    _unreadable(b.items["fields:m.A"], 0)
+    _unreadable(b.items["fields:Other"], 0)
+    fx = b.build()
+    analysis = run(fx)
+    a = analysis.types[0]
+    assert a.field_descriptor is not None and a.field_descriptor.type_name is None and len(a.fields) == 1
+    assert "type name:" in a.field_descriptor.error
+    assert len(analysis.orphan_field_descriptors) == 1
+    assert sum("the field descriptor at" in w and "type name:" in w for w in analysis.warnings) == 2
+
+
+def test_reaching_the_reference_cap_is_warned_and_counted(monkeypatch):
+    from swift_recover.core.report import markdown_report, plaintext_report
+
+    fx = zoo()
+    full = run(fx)
+    assert full.stats["references_capped"] == 0 and not any("data references" in w for w in full.warnings)
+    assert "at least" not in markdown_report(full, "t", "n")
+    monkeypatch.setattr(recover, "MAX_REFERENCES", 5)
+    analysis = run(fx)
+    assert len(analysis.references) == 5 and analysis.stats["references_capped"] == 1
+    assert any("at least 5 data references were found" in w for w in analysis.warnings)
+    assert "| Data references found | at least 5 |" in markdown_report(analysis, "t", "n")
+    assert "Data references found: at least 5" in plaintext_report(analysis, "t", "n")
+
+
+def test_pure_names_warns_when_names_are_left_out():
+    fx = zoo()
+    analysis = run(fx)
+    item = analysis.types[0]
+    item.superclass = TypeText(None, None, None, "AA1", "AA1")
+    told = []
+    assert pure_names(analysis, limit=1, warn=told.append) == ["AA1"]
+    assert len(told) == 1 and "more than 1 type names" in told[0]
+    told.clear()
+    assert pure_names(analysis, limit=2, warn=told.append) == ["AA1", "x"] and told == []
+    assert pure_names(analysis, limit=1) == ["AA1"]   # no callback: nothing to tell
+    assert pure_names(analysis, limit=0, warn=told.append) == [] and len(told) == 1   # stops at the superclass
+
+
+def test_a_reference_field_that_cannot_be_read_is_skipped():
+    refs = recover._References(MemoryImage([Region(0x1000, bytes(8))]))
+    refs.relative(0x9000)
+    assert refs.pairs == []

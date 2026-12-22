@@ -36,7 +36,10 @@ ELF_NAMES: Mapping[str, str] = MappingProxyType({
 })
 #: Section names of the reflection metadata of Swift before 5 (a different, unsupported format).
 LEGACY_PREFIXES = ("__swift3_", "__swift4_", "swift3_", "swift4_")
+#: Most Swift, legacy or unreadable section entries kept (other sections do not count).
 _MAX_RANGES = 4096
+#: Most section entries looked at in all (each one that is not a Swift section costs one name lookup).
+_MAX_SECTIONS = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -82,31 +85,38 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
     warnings: List[str] = []
     legacy: List[str] = []
     macho = elf = False
-    count = 0
+    count = kept = 0
     for entry in sections:
         count += 1
-        if count > _MAX_RANGES:
-            warnings.append(f"more than {_MAX_RANGES} sections; the rest are ignored")
+        if count > _MAX_SECTIONS:
+            warnings.append(f"more than {_MAX_SECTIONS} sections; the rest are ignored")
             break
+        key: Optional[str] = None
         try:
             name, start, end = entry
             start, end = int(start), int(end)
         except (TypeError, ValueError):
-            warnings.append("a section entry could not be read")
-            continue
-        short = canonical(name)
-        if short.startswith(LEGACY_PREFIXES):
-            legacy.append(str(name))
-            continue
-        key = MACHO_NAMES.get(short)
-        if key is not None:
-            macho = True
+            name = None
         else:
-            key = ELF_NAMES.get(short)
-            if key is None:
-                continue
-            elf = True
-        _add(found, key, str(name), start, end, warnings)
+            short = canonical(name)
+            if not short.startswith(LEGACY_PREFIXES):
+                key = MACHO_NAMES.get(short) or ELF_NAMES.get(short)
+                if key is None:
+                    continue
+        kept += 1
+        if kept > _MAX_RANGES:
+            warnings.append(f"more than {_MAX_RANGES} Swift sections; the rest are ignored")
+            break
+        if name is None:
+            warnings.append("a section entry could not be read")
+        elif key is None:
+            legacy.append(str(name))
+        else:
+            if short in MACHO_NAMES:
+                macho = True
+            else:
+                elf = True
+            _add(found, key, str(name), start, end, warnings)
     symbol_table: Dict[str, int] = {}
     for entry in symbols:
         try:

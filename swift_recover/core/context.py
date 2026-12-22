@@ -191,6 +191,9 @@ class ContextDescriptor:
     size: int = 8
     #: Associated type names the descriptor lists past those kept (see :data:`MAX_ASSOCIATED_TYPE_NAMES`).
     more_associated_types: int = 0
+    #: Why the name could not be read (``name`` is then ``""`` and ``bad_name`` is set), or a protocol's associated
+    #: type names (none are then kept).
+    name_error: str = ""
 
     @property
     def kind_name(self) -> str:
@@ -205,11 +208,17 @@ class ContextDescriptor:
         return (self.flags >> 16) & 0xFFFF
 
 
-def _name(image: MemoryImage, field: int, strings: Optional[CStringCache]) -> Tuple[str, bool]:
+def _name(image: MemoryImage, field: int, strings: Optional[CStringCache]) -> Tuple[str, bool, str]:
+    """The name at the relative pointer ``field``, whether it is bad and why it could not be read (a failed read
+    keeps the descriptor: ``("", True, message)``)."""
     target = image.rel_direct(field, nullable=True)
     if target is None:
-        return "", False
-    return read_cstring(image, target, strings)
+        return "", False, ""
+    try:
+        name, bad = read_cstring(image, target, strings)
+    except ParseError as exc:
+        return "", True, f"the name could not be read: {exc}"
+    return name, bad, ""
 
 
 def parse_context(image: MemoryImage, addr: int, names: Optional[NameCache] = None,
@@ -232,15 +241,15 @@ def parse_context(image: MemoryImage, addr: int, names: Optional[NameCache] = No
     parent = image.rel_indirectable(addr + 4)
     kind_flags = (flags >> 16) & 0xFFFF
     if kind == MODULE:
-        name, bad = _name(image, addr + 8, strings)
-        return ContextDescriptor(addr, kind, flags, generic, name, bad, parent, size=12)
+        name, bad, name_error = _name(image, addr + 8, strings)
+        return ContextDescriptor(addr, kind, flags, generic, name, bad, parent, size=12, name_error=name_error)
     if kind == EXTENSION:
         target = image.rel_direct(addr + 8, nullable=False)
         extended = read_name(image, target, names)  # type: ignore[arg-type]
         return ContextDescriptor(addr, kind, flags, generic, parent=parent, extended=extended, size=12)
     if kind in (ANONYMOUS, OPAQUE_TYPE):
         return ContextDescriptor(addr, kind, flags, generic, parent=parent)
-    name, bad = _name(image, addr + 8, strings)
+    name, bad, name_error = _name(image, addr + 8, strings)
     if kind == PROTOCOL:
         in_signature = image.u32(addr + 12)
         requirements = image.u32(addr + 16)
@@ -250,14 +259,19 @@ def parse_context(image: MemoryImage, addr: int, names: Optional[NameCache] = No
         associated: Tuple[str, ...] = ()
         more = 0
         if names_at is not None:
-            associated, more = _words(image, names_at, min(requirements, MAX_ASSOCIATED_TYPE_NAMES), strings)
+            try:
+                associated, more = _words(image, names_at, min(requirements, MAX_ASSOCIATED_TYPE_NAMES), strings)
+            except ParseError as exc:
+                problem = f"the associated type names could not be read: {exc}"
+                name_error = f"{name_error}; {problem}" if name_error else problem
         return ContextDescriptor(addr, kind, flags, generic, name, bad, parent,
                                  num_requirements_in_signature=in_signature, num_requirements=requirements,
-                                 associated_type_names=associated, size=24, more_associated_types=more)
+                                 associated_type_names=associated, size=24, more_associated_types=more,
+                                 name_error=name_error)
     access = image.rel_direct(addr + 12, nullable=True)
     fields = image.rel_direct(addr + 16, nullable=True)
     common = dict(address=addr, kind=kind, flags=flags, is_generic=generic, name=name, bad_name=bad, parent=parent,
-                  access_function=access, fields=fields, metadata_init=kind_flags & 3)
+                  access_function=access, fields=fields, metadata_init=kind_flags & 3, name_error=name_error)
     if kind == STRUCT:
         return ContextDescriptor(num_fields=image.u32(addr + 20), field_offset_vector_offset=image.u32(addr + 24),
                                  size=28, **common)

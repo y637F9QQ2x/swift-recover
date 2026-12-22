@@ -389,3 +389,17 @@ def test_names_for_the_demangler_poll_for_cancellation(monkeypatch):
     task = plugin.show_report_command(view)
     assert not task.completed and ("warn", "cancelled", "Swift Metadata Recover") in bn.LOG
     assert bn.DEMANGLE_CALLS == [] and bn.REPORTS == []
+
+
+def test_names_left_out_of_the_demangler_are_warned_about(monkeypatch):
+    view = view_from_fixture(zoo())
+    real = plugin.pure_names
+
+    def capped(analysis, *args, **kwargs):
+        return real(analysis, 0, **kwargs)   # the zoo has one name for the demangler: it is past this cap
+
+    monkeypatch.setattr(plugin, "pure_names", capped)
+    task = plugin.show_report_command(view)
+    assert task.completed and any("type names need the demangler" in w for w in task.analysis.warnings)
+    assert "type names need the demangler" in bn.REPORTS[-1][2]
+    assert any(level == "warn" and "type names need the demangler" in t for level, t, _g in bn.LOG)

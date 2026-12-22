@@ -61,6 +61,8 @@ class FieldDescriptor:
     superclass: Optional[MangledName]
     records: Tuple[FieldRecord, ...]
     record_size: int = MIN_RECORD_SIZE
+    #: Why the type name or the superclass could not be read (that name is then ``None``).
+    error: str = ""
 
     @property
     def size(self) -> int:
@@ -116,8 +118,11 @@ def parse_field_descriptor(image: MemoryImage, addr: int, names: Optional[NameCa
     if max_records is not None and count > max_records:
         raise LimitError(f"{count} field records are more than the {max(0, max_records)} this analysis still reads",
                          addr)
-    type_name, _error = _mangled(image, addr, names)
-    superclass, _error = _mangled(image, addr + 4, names)
+    type_name, type_error = _mangled(image, addr, names)
+    superclass, superclass_error = _mangled(image, addr + 4, names)
+    problems = [f"type name: {type_error}"] if type_error else []
+    if superclass_error:
+        problems.append(f"superclass: {superclass_error}")
     records: List[FieldRecord] = []
     for index in range(count):
         if tick is not None and not index & 63:
@@ -135,7 +140,7 @@ def parse_field_descriptor(image: MemoryImage, addr: int, names: Optional[NameCa
         except ParseError as exc:
             error = error or str(exc)
         records.append(FieldRecord(at, flags, name, field_type, error))
-    return FieldDescriptor(addr, kind, type_name, superclass, tuple(records), record_size)
+    return FieldDescriptor(addr, kind, type_name, superclass, tuple(records), record_size, "; ".join(problems))
 
 
 def walk_fieldmd(image: MemoryImage, start: int, end: int, tick: Optional[Callable[[], None]] = None,
