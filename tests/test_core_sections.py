@@ -127,3 +127,8 @@ def test_only_pe_coff_swift_names_are_listed_as_coff():
     found = locate([("sw5_custom", 0, 4), ("__DATA,sw5thing", 4, 8), ("__TEXT.sw5tymd", 8, 12), (".sw5", 12, 16),
                     (".sw5prt", 16, 20), (" .sw5bltn ", 20, 24), ("sw5test", 24, 28)])
     assert found.coff == (".sw5prt", " .sw5bltn ", "sw5test") and found.warnings == ()
+
+
+def test_pe_coff_dynamic_replacement_sections_are_listed_as_coff():
+    found = locate([(".sw5repl", 8, 12), (".sw5reps", 16, 20), (".sw5prt$B", 12, 16)])
+    assert found.coff == (".sw5repl", ".sw5reps", ".sw5prt$B") and found.warnings == ()

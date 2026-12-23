@@ -41,7 +41,7 @@ LEGACY_PREFIXES = ("__swift3_", "__swift4_", "swift3_", "swift4_")
 COFF_PREFIX = "sw5"
 #: The PE/COFF Swift 5 section names (without the leading dot) that SwiftRT-COFF.cpp lists.
 _COFF_NAMES = ("sw5tymd", "sw5flmd", "sw5prtc", "sw5prt", "sw5asty", "sw5rfst", "sw5tyrf", "sw5bltn", "sw5cptr",
-               "sw5mpen", "sw5acfn", "sw5ratt", "sw5test")
+               "sw5mpen", "sw5acfn", "sw5ratt", "sw5test", "sw5repl", "sw5reps")
 #: Most Swift sections read, and separately most legacy, PE/COFF or unreadable section entries listed (other
 #: sections do not count; unread entries past the cap are counted, not listed, and do not end the scan).
 _MAX_RANGES = 4096
