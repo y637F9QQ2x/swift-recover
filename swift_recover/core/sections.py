@@ -39,7 +39,11 @@ LEGACY_PREFIXES = ("__swift3_", "__swift4_", "swift3_", "swift4_")
 #: Prefix of the section names of the Swift 5 metadata in PE/COFF images (``.sw5tymd``, ``.sw5flmd``, ``.sw5prt``,
 #: ``.sw5prtc``, ``.sw5asty``, ``.sw5rfst``, ``.sw5tyrf`` and more, after SwiftRT-COFF.cpp), a format not read here.
 COFF_PREFIX = "sw5"
-#: Most Swift, legacy, PE/COFF or unreadable section entries kept (other sections do not count).
+#: The PE/COFF Swift 5 section names (without the leading dot) that SwiftRT-COFF.cpp lists.
+_COFF_NAMES = ("sw5tymd", "sw5flmd", "sw5prtc", "sw5prt", "sw5asty", "sw5rfst", "sw5tyrf", "sw5bltn", "sw5cptr",
+               "sw5mpen", "sw5acfn", "sw5ratt", "sw5test")
+#: Most Swift sections read, and separately most legacy, PE/COFF or unreadable section entries listed (other
+#: sections do not count; unread entries past the cap are counted, not listed, and do not end the scan).
 _MAX_RANGES = 4096
 #: Most section entries looked at in all (each one that is not a Swift section costs one name lookup).
 _MAX_SECTIONS = 1 << 20
@@ -93,7 +97,7 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
     legacy: List[str] = []
     coff: List[str] = []
     macho = elf = False
-    count = kept = 0
+    count = kept = unread_count = 0
     for entry in sections:
         count += 1
         if count > _MAX_SECTIONS:
@@ -111,13 +115,18 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
             if not short.startswith(LEGACY_PREFIXES):
                 key = MACHO_NAMES.get(short) or ELF_NAMES.get(short)
                 if key is None:
-                    if not short.startswith(COFF_PREFIX):
+                    if not _is_coff(name):
                         continue
                     unread = coff
-        kept += 1
-        if kept > _MAX_RANGES:
-            warnings.append(f"more than {_MAX_RANGES} Swift sections; the rest are ignored")
-            break
+        if key is None:
+            unread_count += 1
+            if unread_count > _MAX_RANGES:
+                continue
+        else:
+            kept += 1
+            if kept > _MAX_RANGES:
+                warnings.append(f"more than {_MAX_RANGES} Swift sections; the rest are ignored")
+                break
         if name is None:
             warnings.append("a section entry could not be read")
         elif key is None:
@@ -128,6 +137,9 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
             else:
                 elf = True
             _add(found, key, str(name), start, end, warnings)
+    if unread_count > _MAX_RANGES:
+        warnings.append(f"more than {_MAX_RANGES} Swift sections that are not read; "
+                        f"{unread_count - _MAX_RANGES} more are not listed")
     symbol_table: Dict[str, int] = {}
     for entry in symbols:
         try:
@@ -151,6 +163,14 @@ def locate(sections: Iterable[Tuple[str, int, int]], symbols: Iterable[Tuple[str
     fmt = "mach-o" if macho else "elf" if elf else None
     ranges = MappingProxyType({key: tuple(sorted(set(spans))) for key, spans in found.items()})
     return SwiftSections(ranges, fmt, tuple(legacy), tuple(warnings), tuple(coff))
+
+
+def _is_coff(name: str) -> bool:
+    """Whether ``name`` (no segment prefix, at most one leading dot) is a PE/COFF Swift 5 section name."""
+    name = str(name).strip()
+    if name.startswith("."):
+        name = name[1:]
+    return name.startswith(_COFF_NAMES)
 
 
 def _add(found: Dict[str, List[Tuple[int, int]]], key: str, name: str, start: int, end: int,

@@ -107,3 +107,23 @@ def test_locate_lists_pe_coff_swift_sections_as_unsupported():
 def test_pe_coff_sections_count_against_the_swift_section_cap():
     found = locate((f".sw5rfst{i}", i, i + 1) for i in range(5000))
     assert len(found.coff) == 4096 and any("more than 4096 Swift sections" in w for w in found.warnings)
+
+
+def test_unread_sections_past_the_cap_do_not_hide_the_swift5_sections():
+    # Thousands of unread names (PE/COFF, legacy, unreadable) sorted before the real Swift 5 sections.
+    sections = [(f".sw5rfst{i}", i, i + 1) for i in range(5000)]
+    sections += [(f"__swift3_typeref{i}", i, i + 1) for i in range(100)] + [None] * 10
+    sections += [("swift5_type_metadata", 0x10, 0x18), ("swift5_fieldmd", 0x20, 0x40)]
+    found = locate(sections)
+    assert not found.empty and found.fmt == "elf"
+    assert found.get("types") == ((0x10, 0x18),) and found.get("fieldmd") == ((0x20, 0x40),)
+    assert len(found.coff) + len(found.legacy) == 4096
+    assert sum("could not be read" in w for w in found.warnings) == 0
+    assert any("more than 4096 Swift sections that are not read; 1014 more are not listed" in w
+               for w in found.warnings)
+
+
+def test_only_pe_coff_swift_names_are_listed_as_coff():
+    found = locate([("sw5_custom", 0, 4), ("__DATA,sw5thing", 4, 8), ("__TEXT.sw5tymd", 8, 12), (".sw5", 12, 16),
+                    (".sw5prt", 16, 20), (" .sw5bltn ", 20, 24), ("sw5test", 24, 28)])
+    assert found.coff == (".sw5prt", " .sw5bltn ", "sw5test") and found.warnings == ()
