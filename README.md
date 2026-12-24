@@ -1,11 +1,12 @@
 # Swift Metadata Recover
 
-Reads the Swift 5 reflection metadata that the Swift compiler emits into Mach-O
-and ELF binaries and applies it to a Binary Ninja view: names and record types
-for the metadata records, data references for their relative pointers, Binary
-Ninja types for Swift structs, classes and enums whose layout the binary states,
-a comment with each type's declaration on its descriptor, and a Markdown report
-of every type with its fields, enum cases, conformances and associated types.
+Swift Metadata Recover reads the Swift 5 reflection metadata that the Swift
+compiler emits into Mach-O and ELF binaries and applies it to a Binary Ninja
+view: names and record types for the metadata records, data references for
+their relative pointers, Binary Ninja types for Swift structs, classes and
+enums whose layout the binary states, a comment with each type's declaration
+on its descriptor, and a Markdown report of every type with its fields, enum
+cases, conformances and associated types.
 
 It is pure Python and runs inside Binary Ninja on Windows, Linux and macOS. It
 needs no external tool and reads everything through the view, so it also works
@@ -17,113 +18,150 @@ messages come from the `Swift Metadata Recover` logger.
 
 ## Features
 
-- **Finding the metadata.** The Mach-O sections `__swift5_types`,
-  `__swift5_types2`, `__swift5_fieldmd`, `__swift5_protos`, `__swift5_proto`
-  and `__swift5_assocty` (also with a `SEG.` or `SEG,` prefix) and the ELF
-  sections `swift5_type_metadata`, `swift5_fieldmd`, `swift5_protocols`,
-  `swift5_protocol_conformances` and `swift5_assocty`. An ELF view without
-  section headers falls back to the `__start_swift5_*`/`__stop_swift5_*`
-  symbols. `__swift5_reflstr` and `__swift5_typeref` are reached through
-  relative pointers. Sections of Swift before 5 (`__swift3_*`, `__swift4_*`)
-  are reported as an unsupported format, and so are the PE/COFF sections
-  `.sw5*` (the commands say so instead of reporting that no metadata was
-  found).
-- **Records.** Context descriptors (module, extension, anonymous, protocol,
-  opaque type, struct, class, enum) with their parent chains, field
-  descriptors (field names, `var`/`let`, enum cases with payload types and the
-  `indirect` flag, superclasses), protocol descriptors with their associated
-  type names, protocol conformance records (all four type reference kinds,
-  direct and indirect protocol references, retroactive and conditional
-  conformances) and associated type descriptors.
-- **Type names.** Mangled type names are rendered here for a documented
-  subset: symbolic references (resolved to the recovered names, or to the
-  imported symbol for an indirect one), standard substitutions, `Sg`
-  optionals, `y ... G` bound generics with `[T]` and `[K : V]` sugar, the
-  modules `s`, `So` and `SC`, identifiers with `V`, `C`, `O` and `P`, `Any`,
-  `AnyObject`, protocol existentials, `()`, builtins, `weak`/`unowned` and
-  `.Type`. Names without symbolic references that are outside that subset go
-  to Binary Ninja's own Swift demangler (`$s<name>D`); anything else is shown
-  in an escaped form such as `Say{main.Point}G`. A name with symbolic
-  references is never turned back into mangled text, because that would shift
-  the substitution indices that follow it.
-- **Static metadata.** One pass over the non-executable data finds the type
-  metadata that points at each nominal type descriptor. Struct and enum
-  metadata must have the kind word 0x200 or 0x201, a value witness table (in
-  the binary, or a known builtin one such as `$sBi64_WV`) with a plausible
-  size, and increasing 32-bit field offsets within that size. Class metadata
-  is read with the Objective-C interoperability layout on Mach-O and the
-  native layout on ELF and must have a plausible instance size, alignment
-  mask and class object size, with pointer-sized field offsets inside it.
-  Candidates that disagree are reported, not guessed.
-- **Changes to the view.** Names in swift-demangle's phrasing (`nominal type
-  descriptor for main.Point`, `type metadata accessor for main.Point` as a
-  function, `type metadata for main.Point`, `value witness table for ...`,
-  `module descriptor main`, `protocol descriptor for main.Container`,
-  `reflection metadata field descriptor main.Point`, `protocol conformance
-  descriptor for main.Point : Swift.Equatable`, `protocol witness table for
-  main.Point : Swift.Equatable` or `protocol witness table pattern for ...`,
-  `reflection metadata associated type descriptor main.Point :
-  main.Container`); `swift_*` record types on every record and list; a data
-  reference for every relative pointer that was followed; and a
-  `[swift-recover]` comment with the type's declaration on each descriptor.
-  Existing user names and names from the binary are kept (only automatic
-  placeholder names such as `sub_...`, `j_sub_...`, `data_...`, `byte_...`,
-  `word_...`, `dword_...`, `qword_...`, `unk_...`, `off_...`, `str_...` and
-  `jump_...` are replaced), data typed differently by the user is left alone
-  and only `[swift-recover]` comment lines are replaced. A `swift_*` record
-  type the user changed since an earlier run is kept as it is.
-- **Binary Ninja types.** A structure for each non-generic struct or class
-  whose metadata needs no runtime initialization and whose field offsets and
-  size are in its static metadata (classes without a resilient superclass),
-  and an enumeration for each native enum without payload cases whose layout
-  shows the native numbering (cases 0 to n-1 in the smallest tag, with the
-  unused tag values as extra inhabitants). A C-compatible `@objc` enum stores
-  its raw values, so it gets no enumeration. Types are named with one
-  qualified-name component, `module.Type` (control characters and backticks
-  replaced by `_`), the form Binary Ninja's Swift type reconstruction uses
-  for its own type names. Members are typed as Swift's fixed-width integers,
-  `Float`, `Double` and `Bool`; strong, optional and `unowned` class
-  references, `AnyObject`, unsafe pointers and the single reference of an
-  `Array`, `Dictionary` or `Set` as pointers (to the class's structure when
-  one was made); a `weak` reference as `void*` (it holds a side table
-  reference, not the object); structs and enums made here by name; anything
-  else as `uint8_t[]` of its span. Root classes get `metadata` and
-  `refCounts` header members; a subclass gets its superclass as a `super`
-  member. Only empty placeholder structures, `void` typedefs and types this
-  plugin created earlier that nobody changed since are replaced: each
-  created type's fingerprint (its width and members) is stored with the
-  summary, and a type that no longer matches it is kept.
-- **Report.** Summary counts, the changes made, Swift-like declarations
-  (struct, class, enum and protocol, with parent, superclass, fields with
-  types and offsets, cases, conformances and associated types) and, for each
-  type without a Binary Ninja type, the reason. The report shows up to 2000
-  types with up to 256 fields, cases and typealiases each, up to 2000
-  entries of each other section (protocols, conformances and associated
-  types of other types, other field descriptors with up to 256 records),
-  and at most 200,000 lines and 32 MiB of declarations in all; a line says
-  how many more there are. Save Type Dump... writes all of them as plain
-  text, and Save Type Dump (JSON)... writes them as JSON. The report and
-  the plain-text dump list up to 64 associated types of a protocol.
-- **Crafted input cannot crash or stall the analysis.** Every read is bounds
-  checked; counts, record sizes, name lengths (padding included), parent
-  chains (64 levels, with cycle detection) and the mangled-name renderer
-  (256 stack entries, 64 levels, 4096 characters) are capped; a bad record
-  becomes a warning and the rest is still read. The total work is bounded
-  too: each mangled name and each plain name is read once (records that
-  share a name share one copy, and the plain names kept are capped at 64
-  Mi characters in all), a protocol keeps at most as many associated type
-  names as it has requirements (and at most 256), each context is named once
-  per request (with a cap on naming it again), the type an extension
-  extends is rendered once (once per request when its name depends on
-  where it is asked from) within 64 MiB of rendered names in all, full
-  names and imported symbol names are cut to a fixed length, a shared
-  mangled name's references are collected once, field descriptors come
-  from one walk of the `fieldmd` sections (a pointer into the middle of one
-  is refused, and others are read within a record budget), a field
-  descriptor that several types point at is read, planned and listed once,
-  and the static metadata search reads each field offset vector once within
-  an offset budget. Every step polls Cancel by time. No data is
-  decompressed, so no decompression limit is involved.
+### Finding the metadata
+
+The plugin reads the Mach-O sections `__swift5_types`, `__swift5_types2`,
+`__swift5_fieldmd`, `__swift5_protos`, `__swift5_proto` and `__swift5_assocty`
+(also with a `SEG.` or `SEG,` prefix) and the ELF sections
+`swift5_type_metadata`, `swift5_fieldmd`, `swift5_protocols`,
+`swift5_protocol_conformances` and `swift5_assocty`. An ELF view without
+section headers falls back to the `__start_swift5_*`/`__stop_swift5_*`
+symbols. `__swift5_reflstr` and `__swift5_typeref` are reached through
+relative pointers. Sections of Swift before 5 (`__swift3_*`, `__swift4_*`)
+are reported as an unsupported format, and so are the PE/COFF sections
+`.sw5*`: the commands say so instead of reporting that no metadata was found.
+
+### Records
+
+Context descriptors (module, extension, anonymous, protocol, opaque type,
+struct, class, enum) are read with their parent chains. Field descriptors give
+field names, `var`/`let`, enum cases with payload types and the `indirect`
+flag, and superclasses. Protocol descriptors come with their associated type
+names, and protocol conformance records cover all four type reference kinds,
+direct and indirect protocol references, and retroactive and conditional
+conformances. Associated type descriptors are read as well.
+
+### Type names
+
+Mangled type names are rendered here for a documented subset: symbolic
+references (resolved to the recovered names, or to the imported symbol for an
+indirect one), standard substitutions, `Sg` optionals, `y ... G` bound
+generics with `[T]` and `[K : V]` sugar, the modules `s`, `So` and `SC`,
+identifiers with `V`, `C`, `O` and `P`, `Any`, `AnyObject`, protocol
+existentials, `()`, builtins, `weak`/`unowned` and `.Type`. Names without
+symbolic references that are outside that subset go to Binary Ninja's own
+Swift demangler (`$s<name>D`). Anything else, and every such name when that
+demangler is not available, is shown in an escaped form such as
+`Say{main.Point}G`. A name with symbolic references is never turned back
+into mangled text, because that would shift the substitution indices that
+follow it.
+
+### Static metadata
+
+One pass over the non-executable data finds the type metadata that points at
+each nominal type descriptor. Struct and enum metadata must have the kind word
+0x200 or 0x201 and a value witness table (in the binary, or a known builtin
+one such as `$sBi64_WV`) that gives a size of at most 16 MiB, and a struct's
+32-bit field offsets must increase and stay within that size. Class metadata is read
+with the Objective-C interoperability layout on Mach-O and the native layout
+on ELF. It must have an instance size of at most 16 MiB, an alignment mask of
+the form 2^n - 1 that is at most 127, and a class object that reaches the
+descriptor pointer and holds the field offset vector; its pointer-sized field
+offsets must increase and stay within the instance size. When candidates
+disagree, no layout is used and the report gives the type the reason
+"ambiguous".
+
+### Changes to the view
+
+Records get names in swift-demangle's phrasing: `nominal type descriptor for
+main.Point`, `type metadata accessor for main.Point` (as a function), `type
+metadata for main.Point`, `value witness table for ...`, `module descriptor
+main`, `protocol descriptor for main.Container`, `reflection metadata field
+descriptor main.Point`, `protocol conformance descriptor for main.Point :
+Swift.Equatable`, `protocol witness table for main.Point : Swift.Equatable` or
+`protocol witness table pattern for ...`, and `reflection metadata associated
+type descriptor main.Point : main.Container`. Every record and list gets a
+`swift_*` record type, every relative pointer that was followed gets a data
+reference, and each descriptor gets a `[swift-recover]` comment with the
+type's declaration.
+
+Existing user names and names from the binary are kept. Only automatic
+placeholder names such as `sub_...`, `j_sub_...`, `data_...`, `byte_...`,
+`word_...`, `dword_...`, `qword_...`, `unk_...`, `off_...`, `str_...` and
+`jump_...` are replaced. Data the user typed differently is left alone, and
+only `[swift-recover]` comment lines are replaced. A `swift_*` record type the
+user changed since an earlier run is kept as it is.
+
+### Binary Ninja types
+
+A structure is made for each non-generic struct or class whose static
+metadata holds its field offsets and size, where that metadata needs no
+runtime initialization and a class has no resilient superclass.
+
+An enumeration is made for each native enum whose cases all lack payloads and
+whose layout shows the native numbering: cases 0 to n-1 in the smallest tag,
+with the unused tag values as extra inhabitants. A C-compatible `@objc` enum
+stores its raw values, so it gets no enumeration.
+
+Types are named with one qualified-name component, `module.Type` (control
+characters and backticks replaced by `_`), the form Binary Ninja's Swift type
+reconstruction uses for its own type names. Members are typed as Swift's
+fixed-width integers, `Float`, `Double` and `Bool`. Strong, optional and
+`unowned` class references, `AnyObject`, unsafe pointers and the single
+reference of an `Array`, `Dictionary` or `Set` become pointers (to the class's
+structure when one was made). A `weak` reference becomes `void*`, because it
+holds a side table reference, not the object. Structs and enums made here are
+used by name, and anything else becomes `uint8_t[]` of its span. Root classes
+get `metadata` and `refCounts` header members; a subclass gets its superclass
+as a `super` member.
+
+Only empty placeholder structures, `void` typedefs and types this plugin
+created earlier that nobody changed since are replaced. Each created type's
+fingerprint (its width and members) is stored with the summary, and a type
+that no longer matches it is kept.
+
+### Report
+
+The report gives summary counts, the changes made, Swift-like declarations
+(struct, class, enum and protocol, with parent, superclass, fields with types
+and offsets, cases, conformances and associated types) and, for each type
+without a Binary Ninja type, the reason. It shows up to 2000 types with up to
+256 fields, cases and typealiases each, up to 2000 entries of each other
+section (protocols, conformances and associated types of other types, other
+field descriptors with up to 256 records), and at most 200,000 lines and
+32 MiB of declarations in all; a line says how many more there are. Save Type
+Dump... writes all of them as plain text, and Save Type Dump (JSON)... writes
+them as JSON. The report and the plain-text dump list up to 64 associated
+types of a protocol.
+
+### Malformed metadata
+
+Every read is bounds checked, and counts, record sizes and name lengths
+(padding included) are capped. A bad record becomes a warning and the rest is
+still read. Inside the core, malformed metadata raises only `ParseError` or
+`LimitError`; `tests/test_core_fuzz.py` (at least 2000 seeded mutations per
+parser) and `tests/test_core_hostile.py` (hand-written hostile images) check
+this. The fixed caps are:
+
+| What | Cap |
+|---|---|
+| Parent chain of a context | 64 levels, with cycle detection |
+| Mangled-name renderer | 256 stack entries, 64 levels, 4096 characters |
+| Plain names kept, all records together | 64 Mi characters |
+| Associated type names of a protocol | as many as it has requirements, at most 256 |
+| Rendered extension names, all together | 64 MiB |
+
+The total work is bounded too. Each mangled name and each plain name is read
+once, and records that share a name share one copy. Each context is named once
+per request, with a cap on naming it again. The type an extension extends is
+rendered once (once per request when its name depends on where it is asked
+from). Full names and imported symbol names are cut to a fixed length, and the
+references of a shared mangled name are collected once. Field descriptors come
+from one walk of the `fieldmd` sections: a pointer into the middle of one is
+refused, and others are read within a record budget. A field descriptor that
+several types point at is read, planned and listed once, and the static
+metadata search reads each field offset vector once within an offset budget.
+Every step polls Cancel by time.
 
 ## Installation
 
@@ -148,9 +186,9 @@ Notes:
   undoes them.
 - The analysis is kept for the session, so a second command does not read the
   metadata again; a change to the segments or sections (a rebase) starts over.
-- Running Recover Swift Types again replaces this plugin's own types (those
-  nobody changed since) and comment lines and leaves everything else as it
-  is.
+- Recover Swift Types can be run again. What it replaces and what it keeps is
+  described under [Changes to the view](#changes-to-the-view) and
+  [Binary Ninja types](#binary-ninja-types).
 
 ## Settings
 
@@ -224,18 +262,16 @@ print(type_dump(analyze(image, sections, objc_interop=True)))
 - On arm64e, pointers in the metadata are authenticated; metadata Binary Ninja
   does not show as plain addresses is not matched (the count of types
   without static metadata is in the report).
-- Type names outside the rendered subset depend on Binary Ninja's Swift
-  demangler; without it they are shown in the escaped raw form. Whether that
-  demangler returns the text of a bare type mangling (`$s<name>D`) in the
-  result's name or only in its type has not been checked against a Binary
-  Ninja whose license allows the call; both are read.
-- Types are named `module.Type`, the form Binary Ninja's Swift type
-  reconstruction uses, but whether they take the place of the placeholder
-  types that `analysis.swift.extractTypesFromMangledNames` creates has not
-  been checked in Binary Ninja yet. Private, file-private and local types
-  are named through their anonymous context (`main.(private).Secret`, where
-  demanglers print `main.(Secret in _...)`), and types nested in an
-  extension of another module's type are named after the extended type
+- Whether Binary Ninja's Swift demangler returns the text of a bare type
+  mangling (`$s<name>D`) in the result's name or only in its type has not
+  been checked against a Binary Ninja whose license allows the call; both are
+  read.
+- Whether the `module.Type` types take the place of the placeholder types
+  that `analysis.swift.extractTypesFromMangledNames` creates has not been
+  checked in Binary Ninja yet. Private, file-private and local types are
+  named through their anonymous context (`main.(private).Secret`, where
+  demanglers print `main.(Secret in _...)`), and types nested in an extension
+  of another module's type are named after the extended type
   (`Swift.Int.Helper`), so their names differ from Binary Ninja's.
 - The record layouts and the renderer are checked by the tests against
   synthetic images built from the Swift ABI documentation. No binary built
