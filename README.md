@@ -62,12 +62,12 @@ One pass over the non-executable data finds the type metadata that points at
 each nominal type descriptor. Struct and enum metadata must have the kind word
 0x200 or 0x201 and a value witness table (in the binary, or a known builtin
 one such as `$sBi64_WV`) that gives a size of at most 16 MiB, and a struct's
-32-bit field offsets must increase and stay within that size. Class metadata is read
-with the Objective-C interoperability layout on Mach-O and the native layout
-on ELF. It must have an instance size of at most 16 MiB, an alignment mask of
-the form 2^n - 1 that is at most 127, and a class object that reaches the
-descriptor pointer and holds the field offset vector; its pointer-sized field
-offsets must increase and stay within the instance size. When candidates
+32-bit field offsets must increase and stay within that size. Class metadata is
+read with the Objective-C interoperability layout on Mach-O and the native
+layout on ELF. It must have an instance size of at most 16 MiB, an alignment
+mask of the form 2^n - 1 that is at most 127, and a class object that reaches
+the descriptor pointer and holds the field offset vector; its pointer-sized
+field offsets must increase and stay within the instance size. When candidates
 disagree, no layout is used and the report gives the type the reason
 "ambiguous".
 
@@ -95,8 +95,8 @@ user changed since an earlier run is kept as it is.
 ### Binary Ninja types
 
 A structure is made for each non-generic struct or class whose static
-metadata holds its field offsets and size, where that metadata needs no
-runtime initialization and a class has no resilient superclass.
+metadata holds its field offsets and size; the metadata must need no
+runtime initialization, and a class must have no resilient superclass.
 
 An enumeration is made for each native enum whose cases all lack payloads and
 whose layout shows the native numbering: cases 0 to n-1 in the smallest tag,
@@ -105,15 +105,15 @@ stores its raw values, so it gets no enumeration.
 
 Types are named with one qualified-name component, `module.Type` (control
 characters and backticks replaced by `_`), the form Binary Ninja's Swift type
-reconstruction uses for its own type names. Members are typed as Swift's
-fixed-width integers, `Float`, `Double` and `Bool`. Strong, optional and
-`unowned` class references, `AnyObject`, unsafe pointers and the single
-reference of an `Array`, `Dictionary` or `Set` become pointers (to the class's
-structure when one was made). A `weak` reference becomes `void*`, because it
-holds a side table reference, not the object. Structs and enums made here are
-used by name, and anything else becomes `uint8_t[]` of its span. Root classes
-get `metadata` and `refCounts` header members; a subclass gets its superclass
-as a `super` member.
+reconstruction uses for its own type names. Swift's fixed-width integers,
+`Float`, `Double` and `Bool` get the matching fixed-width types. Strong,
+optional and `unowned` class references, `AnyObject`, unsafe pointers and the
+single reference of an `Array`, `Dictionary` or `Set` become pointers (to the
+class's structure when one was made). A `weak` reference becomes `void*`,
+because it holds a side table reference, not the object. Structs and enums made
+here are used by name, and anything else becomes `uint8_t[]` of its span. Root
+classes get `metadata` and `refCounts` header members; a subclass gets its
+superclass as a `super` member.
 
 Only empty placeholder structures, `void` typedefs and types this plugin
 created earlier that nobody changed since are replaced. Each created type's
@@ -186,7 +186,7 @@ Notes:
   undoes them.
 - The analysis is kept for the session, so a second command does not read the
   metadata again; a change to the segments or sections (a rebase) starts over.
-- Recover Swift Types can be run again. What it replaces and what it keeps is
+- Recover Swift Types can be run again; what it replaces and what it keeps are
   described under [Changes to the view](#changes-to-the-view) and
   [Binary Ninja types](#binary-ninja-types).
 
