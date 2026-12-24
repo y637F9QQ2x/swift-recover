@@ -50,6 +50,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
+#: An absolute path on a Windows drive in lowercased text: a drive letter, a colon, then slashes or backslashes.
+DRIVE_PATH = re.compile(r"(?<![a-z0-9_])[a-z]:[/\\]+[a-z0-9_.$%~-]")
+#: The one drive path the tests use on purpose (the file name of a view in tests/test_plugin.py), lowercased as it
+#: is written in that source file; spelled in pieces so that this file does not match itself.
+FIXTURE_DRIVE_PATH = "c" + ":\\\\samples\\\\"
 EM_DASH = chr(0x2014)
 EN_DASH = chr(0x2013)
 
@@ -201,8 +206,8 @@ def test_no_long_dashes_in_published_text(manifest, readme):
 
 def test_no_machine_paths_in_shipped_files():
     """No file of the repository names a home directory or a path of the development machine."""
-    patterns = [p.lower() for p in ("C:" + "/Users", "C:" + "\\Users", "C:" + "\\\\Users", "C:" + "/Tools",
-                                    "C:" + "\\Tools", "/" + "home/", "/" + "Users/", "$" + "HOME", "~" + "/")]
+    patterns = [p.lower() for p in ("C:" + "/Users", "C:" + "\\Users", "C:" + "\\\\Users", "/" + "home/",
+                                    "/" + "Users/", "$" + "HOME", "~" + "/")]
     skipped = {".git", "__pycache__", ".pytest_cache", "htmlcov"}
     checked = 0
     for path in sorted(ROOT.rglob("*")):
@@ -211,6 +216,7 @@ def test_no_machine_paths_in_shipped_files():
             continue
         text = path.read_bytes().decode("utf-8", "replace").lower()
         assert not [p for p in patterns if p in text], path
+        assert not DRIVE_PATH.search(text.replace(FIXTURE_DRIVE_PATH, "")), path
         checked += 1
     assert checked >= 40
 

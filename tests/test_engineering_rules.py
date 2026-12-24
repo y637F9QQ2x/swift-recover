@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import io
 import os
+import re
 import sys
 import tokenize
 import unicodedata
@@ -322,11 +323,15 @@ def test_no_long_dashes_anywhere():
         assert not [dash for dash in LONG_DASHES if dash in text], _rel(path)
 
 
-#: Signs of a machine's paths (home directories, user profiles, this workspace) that no shipped file may contain;
-#: spelled in pieces so that this file does not match itself.
+#: Signs of a machine's paths (home directories and user profiles) that no shipped file may contain; spelled in
+#: pieces so that this file does not match itself.
 MACHINE_PATHS = tuple(a + b for a, b in ((b"/ho", b"me/"), (b"/Us", b"ers/"), (b"/ro", b"ot/"), (b":\\Us", b"ers"),
-                                         (b":/Us", b"ers"), (b"AppD", b"ata"), (b":/To", b"ols"),
-                                         (b":\\To", b"ols")))
+                                         (b":/Us", b"ers"), (b"AppD", b"ata")))
+#: An absolute path on a Windows drive: a drive letter, a colon, then slashes or backslashes (escaped or not).
+DRIVE_PATH = re.compile(rb"(?<![A-Za-z0-9_])[A-Za-z]:[/\\]+[A-Za-z0-9_.$%~-]")
+#: The one drive path the tests use on purpose (the file name of a view in tests/test_plugin.py), as it is written
+#: in that source file; spelled in pieces so that this file does not match itself.
+FIXTURE_DRIVE_PATH = b"C" + b":\\\\samples\\\\"
 #: The only file under tests/ that is not Python source.
 TEST_NOTICE = "tests/fake_binaryninja/PROVENANCE.md"
 
@@ -352,6 +357,8 @@ def test_shipped_files_name_no_machine_paths():
             raw = handle.read()
         for needle in MACHINE_PATHS:
             assert needle not in raw, (_rel(path), needle)
+        found = DRIVE_PATH.search(raw.replace(FIXTURE_DRIVE_PATH, b""))
+        assert found is None, (_rel(path), found)
 
 
 THIRD_PARTY_NOTICES = {
